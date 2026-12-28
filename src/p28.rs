@@ -499,51 +499,6 @@ pub fn uos_xml_json(
     )
 }
 
-#[cfg(test)]
-mod tests {
-    use super::uos_xml_json;
-    use serde_json::json;
-
-    /// The clause 9.2.6.1 worked example (the ruby uos_spec's fixture).
-    #[test]
-    fn emits_the_worked_example() {
-        let population = json!({
-            "instances": {
-                "#10": {"keyword": "PERSON", "params": ["John Q. Public", {"ref": "#20"}]},
-                "#20": {"keyword": "CAR", "params": ["BMW", "Z3"]}
-            }
-        });
-        let schema = json!({
-            "_class": "Expressir::Model::Declarations::Schema",
-            "id": "car_ownership",
-            "entities": [
-                {"_class": "Expressir::Model::Declarations::Entity", "id": "person",
-                 "attributes": [
-                    {"_class": "Expressir::Model::Declarations::Attribute", "id": "name"},
-                    {"_class": "Expressir::Model::Declarations::Attribute", "id": "owns"}
-                 ]},
-                {"_class": "Expressir::Model::Declarations::Entity", "id": "car",
-                 "attributes": [
-                    {"_class": "Expressir::Model::Declarations::Attribute", "id": "make"},
-                    {"_class": "Expressir::Model::Declarations::Attribute", "id": "car_model"}
-                 ]}
-            ]
-        });
-        let options = json!({"id": "expdata01", "target_namespace": "urn:co", "prefix": "own"});
-        let xml = uos_xml_json(
-            &serde_json::to_string(&population).unwrap(),
-            &serde_json::to_string(&schema).unwrap(),
-            &serde_json::to_string(&options).unwrap(),
-        )
-        .expect("uos xml");
-        assert!(xml.starts_with("<own:uos id=\"expdata01\""), "{xml}");
-        assert!(xml.contains("<Name>John Q. Public</Name>"), "{xml}");
-        assert!(xml.contains("<Owns ref=\"id20\"></Owns>"), "{xml}");
-        assert!(xml.contains("<own:Car id=\"id20\">"), "{xml}");
-        assert!(xml.contains("<Car_model>Z3</Car_model>"), "{xml}");
-    }
-}
-
 // ---------------------------------------------------------------------
 // The reader faces (expressir#640): the minimal XML reader for the
 // iso_10303_28/uos document subset, then Uos.parse and Document.parse
@@ -1314,4 +1269,49 @@ fn serialize_node(node: &XNode) -> String {
     let mut out = String::new();
     write(node, &mut out);
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::uos_xml_json;
+    use serde_json::json;
+
+    /// The clause 9.2.6.1 worked example (the ruby uos_spec's fixture).
+    #[test]
+    fn emits_the_worked_example() {
+        let population = json!({
+            "instances": {
+                "#10": {"keyword": "PERSON", "params": ["John Q. Public", {"ref": "#20"}]},
+                "#20": {"keyword": "CAR", "params": ["BMW", "Z3"]}
+            }
+        });
+        let schema = json!({
+            "_class": "Expressir::Model::Declarations::Schema",
+            "id": "car_ownership",
+            "entities": [
+                {"_class": "Expressir::Model::Declarations::Entity", "id": "person",
+                 "attributes": [
+                    {"_class": "Expressir::Model::Declarations::Attribute", "id": "name"},
+                    {"_class": "Expressir::Model::Declarations::Attribute", "id": "owns"}
+                 ]},
+                {"_class": "Expressir::Model::Declarations::Entity", "id": "car",
+                 "attributes": [
+                    {"_class": "Expressir::Model::Declarations::Attribute", "id": "make"},
+                    {"_class": "Expressir::Model::Declarations::Attribute", "id": "car_model"}
+                 ]}
+            ]
+        });
+        let options = json!({"id": "expdata01", "target_namespace": "urn:co", "prefix": "own"});
+        let xml = uos_xml_json(
+            &serde_json::to_string(&population).unwrap(),
+            &serde_json::to_string(&schema).unwrap(),
+            &serde_json::to_string(&options).unwrap(),
+        )
+        .expect("uos xml");
+        assert!(xml.starts_with("<own:uos id=\"expdata01\""), "{xml}");
+        assert!(xml.contains("<Name>John Q. Public</Name>"), "{xml}");
+        assert!(xml.contains("<Owns ref=\"id20\"></Owns>"), "{xml}");
+        assert!(xml.contains("<own:Car id=\"id20\">"), "{xml}");
+        assert!(xml.contains("<Car_model>Z3</Car_model>"), "{xml}");
+    }
 }

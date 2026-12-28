@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Other
 
+- Release v2.5.23 ([#257](https://github.com/lutaml/expressir-rs/pull/257)) by @[object]
+- Ride parsanol 1.8.27: the ParserWorker shutdown hook (parsanol-rs#1106/#1108) ([#258](https://github.com/lutaml/expressir-rs/pull/258)) by @[object]
+- Sync stale TODO.expressir-rs status headers with README and upstream state ([#256](https://github.com/lutaml/expressir-rs/pull/256)) by @[object]
+
+### Other
+
 - Ride parsanol 1.8.27: the ParserWorker shutdown hook (parsanol-rs#1106/#1108) ([#258](https://github.com/lutaml/expressir-rs/pull/258)) by @[object]
 - Sync stale TODO.expressir-rs status headers with README and upstream state ([#256](https://github.com/lutaml/expressir-rs/pull/256)) by @[object]
 

@@ -99,7 +99,7 @@ jobs:
       # copy against that repo's main.
       - uses: actions/checkout@v4
         with:
-          repository: lutaml/expressir
+          repository: expressir/expressir
           # The differential rides expressir main: all four Thurman ruby
           # PRs merged (#722/#725/#727/#729), so the ruby lane carries
           # every fix this repo mirrors.

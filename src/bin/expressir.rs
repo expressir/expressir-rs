@@ -146,7 +146,7 @@ fn input_path(args: &[String], index: usize) -> Result<&str, String> {
 }
 
 fn usage() -> String {
-    r#"expressir — the EXPRESS engine (https://github.com/lutaml/expressir-rs)
+    r#"expressir — the EXPRESS engine (https://github.com/expressir/expressir-rs)
 
 USAGE:
     expressir <COMMAND> [input] [args]

@@ -197,3 +197,111 @@ impl ParsedTree {
         model_json(self.arena(), self.root(), path)
     }
 }
+
+/// An incremental parse session over the EXPRESS grammar
+/// (lutaml/expressir-rs#254).
+///
+/// Keeps parsanol's [`parsanol::IncrementalParser`] memo cache across
+/// edits, so an edit re-parses only what the edit invalidated, while
+/// the model wire stays byte-identical to a fresh [`ParsedTree::parse`]
+/// (the parity gate in `tests/incremental_parity.rs`).
+///
+/// The session holds the source the tree currently reflects. After a
+/// failed edit the session has no tree and the next edit runs a full
+/// parse (re-seeding the cache), so a live editor can keep editing
+/// through syntax errors.
+pub struct IncrementalSession {
+    parser: parsanol::IncrementalParser<'static>,
+    source: String,
+    arena: Box<AstArena>,
+    root: Option<parsanol::portable::AstNode>,
+}
+
+impl IncrementalSession {
+    /// Parse `source` and keep the session's cache for later edits.
+    pub fn new(source: &str) -> Result<Self, parsanol::portable::ParseError> {
+        let mut parser = parsanol::IncrementalParser::owned(grammar().clone());
+        let mut arena = Box::new(AstArena::for_input(source.len()));
+        arena.set_input(source.to_string());
+        let raw = parser.parse(source, arena.as_mut())?;
+        let root = to_parslet_compatible(&raw, arena.as_mut(), source);
+        Ok(Self {
+            parser,
+            source: source.to_string(),
+            arena,
+            root: Some(root),
+        })
+    }
+
+    /// The text the session's tree currently reflects.
+    pub fn source(&self) -> &str {
+        &self.source
+    }
+
+    /// Whether the session holds a tree (false after a failed edit).
+    pub fn has_tree(&self) -> bool {
+        self.root.is_some()
+    }
+
+    /// Apply one edit — replace the byte span `[offset, offset +
+    /// old_length)` with `new_length` bytes to produce `new_source` —
+    /// and re-parse (incrementally when the session holds a tree, from
+    /// scratch after a failure).
+    ///
+    /// `new_source` must be the session's source with exactly that span
+    /// replaced. The cache stays consistent with the parse that
+    /// produced `new_source` whether or not the parse succeeds.
+    pub fn apply_edit(
+        &mut self,
+        offset: usize,
+        old_length: usize,
+        new_length: usize,
+        new_source: &str,
+    ) -> Result<(), parsanol::portable::ParseError> {
+        let mut arena = Box::new(AstArena::for_input(new_source.len()));
+        arena.set_input(new_source.to_string());
+        let outcome = if self.root.is_some() {
+            let edit = parsanol::Edit::replace(offset, old_length, new_length);
+            self.parser
+                .parse_with_edit(new_source, arena.as_mut(), edit)
+                .map(|result| result.ast)
+        } else {
+            self.parser.parse(new_source, arena.as_mut())
+        };
+        self.source = new_source.to_string();
+        match outcome {
+            Ok(raw) => {
+                let root = to_parslet_compatible(&raw, arena.as_mut(), new_source);
+                self.arena = arena;
+                self.root = Some(root);
+                Ok(())
+            }
+            Err(error) => {
+                self.root = None;
+                Err(error)
+            }
+        }
+    }
+
+    /// The parslet-shaped model root of the current tree, if any.
+    pub fn root(&self) -> Option<&parsanol::portable::AstNode> {
+        self.root.as_ref()
+    }
+
+    /// The arena the current tree lives in, if any.
+    pub fn arena(&self) -> Option<&AstArena> {
+        self.root.as_ref().map(|_| self.arena.as_ref())
+    }
+
+    /// Emit the sparse lutaml-model wire JSON for the current tree —
+    /// the same shape [`ParsedTree::to_model_json`] emits.
+    pub fn to_model_json(
+        &self,
+        path: &str,
+    ) -> Result<serde_json::Value, crate::model_json::ModelJsonError> {
+        let Some(root) = self.root.as_ref() else {
+            return Err(crate::model_json::ModelJsonError::MissingNode);
+        };
+        model_json(self.arena.as_ref(), root, path)
+    }
+}

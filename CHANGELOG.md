@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- IncrementalSession — edit-driven re-parse with wire parity ([#254](https://github.com/expressir/expressir-rs/pull/254)) ([#260](https://github.com/expressir/expressir-rs/pull/260)) by @[object]
+
+### Other
+
+- Expressir org URLs, EXPRESSIR_CI_PAT_TOKEN; grammar sync from expressir/expressir ([#262](https://github.com/expressir/expressir-rs/pull/262)) by @[object]
+
 ### Other
 
 - Ride parsanol 1.8.27: the ParserWorker shutdown hook (parsanol-rs#1106/#1108) ([#258](https://github.com/lutaml/expressir-rs/pull/258)) by @[object]

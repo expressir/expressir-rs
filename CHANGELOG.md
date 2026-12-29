@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Other
+
+- Emit check_string_no_schema for unknown schema prefixes (expressir#982) ([#274](https://github.com/expressir/expressir-rs/pull/274)) by @[object]
+- Core-tag fan-out — submodule-bump PRs in expressir-py/expressir-ts on release ([#271](https://github.com/expressir/expressir-rs/pull/271)) ([#273](https://github.com/expressir/expressir-rs/pull/273)) by @[object]
+
 ### Fixed
 
 - Bump pyo3 0.22 -> 0.29 (Dependabot security alerts) ([#269](https://github.com/expressir/expressir-rs/pull/269)) by @[object]

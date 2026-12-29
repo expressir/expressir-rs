@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Bump pyo3 0.22 -> 0.29 (Dependabot security alerts) ([#269](https://github.com/expressir/expressir-rs/pull/269)) by @[object]
+
 ### Other
 
 - SRL-corpus parity gate and cold-open/edit bench ([#254](https://github.com/expressir/expressir-rs/pull/254)) ([#265](https://github.com/expressir/expressir-rs/pull/265)) by @[object]

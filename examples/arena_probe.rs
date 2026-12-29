@@ -12,19 +12,13 @@ fn count(a: &AstArena, n: &AstNode, c: &mut [usize; 6]) {
         AstNode::Bool(_) | AstNode::Int(_) | AstNode::Float(_) => c[1] += 1,
         AstNode::StringRef { .. } => c[2] += 1,
         AstNode::InputRef { .. } => c[3] += 1,
-        AstNode::Array {
-            pool_index,
-            length,
-        } => {
+        AstNode::Array { pool_index, length } => {
             c[4] += 1;
             for x in a.get_array(*pool_index as usize, *length as usize) {
                 count(a, &x, c);
             }
         }
-        AstNode::Hash {
-            pool_index,
-            length,
-        } => {
+        AstNode::Hash { pool_index, length } => {
             c[5] += 1;
             for (_k, v) in a.get_hash_items(*pool_index as usize, *length as usize) {
                 count(a, &v, c);
@@ -51,7 +45,9 @@ fn report(name: &str, a: &AstArena, root: &AstNode, input: usize) {
 }
 
 fn main() {
-    let path = std::env::args().nth(1).expect("usage: arena_probe <file.exp>");
+    let path = std::env::args()
+        .nth(1)
+        .expect("usage: arena_probe <file.exp>");
     let source = std::fs::read_to_string(&path).expect("read");
     let grammar = expressir::grammar().clone();
 

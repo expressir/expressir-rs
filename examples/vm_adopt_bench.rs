@@ -14,7 +14,10 @@ fn main() {
         .and_then(|s| s.parse().ok())
         .expect("usage: vm_adopt_bench <rounds> <file.exp>...");
     let paths: Vec<String> = args.collect();
-    assert!(!paths.is_empty(), "usage: vm_adopt_bench <rounds> <file.exp>...");
+    assert!(
+        !paths.is_empty(),
+        "usage: vm_adopt_bench <rounds> <file.exp>..."
+    );
     let sources: Vec<String> = paths
         .iter()
         .map(|p| std::fs::read_to_string(p).expect("read"))

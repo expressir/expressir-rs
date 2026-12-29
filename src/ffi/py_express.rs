@@ -80,7 +80,7 @@ fn version() -> &'static str {
 #[pyfunction]
 fn parse_schema(py: Python<'_>, source: &str) -> PyResult<String> {
     let source = cstr(source)?;
-    py.allow_threads(|| Out(abi::expr_parse_schema(source.as_ptr())).take())
+    py.detach(|| Out(abi::expr_parse_schema(source.as_ptr())).take())
 }
 
 /// Attaches tagged + untagged remarks to a wire; returns the attached
@@ -93,7 +93,7 @@ fn attach_remarks(
     annotations: bool,
 ) -> PyResult<String> {
     let (wire_json, source) = (cstr(wire_json)?, cstr(source)?);
-    py.allow_threads(|| {
+    py.detach(|| {
         Out(abi::expr_attach_remarks(
             wire_json.as_ptr(),
             source.as_ptr(),
@@ -107,7 +107,7 @@ fn attach_remarks(
 #[pyfunction]
 fn format(py: Python<'_>, wire_json: &str, no_remarks: bool) -> PyResult<String> {
     let wire_json = cstr(wire_json)?;
-    py.allow_threads(|| Out(abi::expr_format(wire_json.as_ptr(), flag(no_remarks))).take())
+    py.detach(|| Out(abi::expr_format(wire_json.as_ptr(), flag(no_remarks))).take())
 }
 
 /// Runs the checker over a wire; returns the findings JSON array.
@@ -115,7 +115,7 @@ fn format(py: Python<'_>, wire_json: &str, no_remarks: bool) -> PyResult<String>
 fn check(py: Python<'_>, wire_json: &str, dialect: Option<&str>) -> PyResult<String> {
     let wire_json = cstr(wire_json)?;
     let dialect = dialect.map(cstr).transpose()?;
-    py.allow_threads(|| {
+    py.detach(|| {
         let ptr = dialect.as_ref().map_or(std::ptr::null(), |d| d.as_ptr());
         Out(abi::expr_check(wire_json.as_ptr(), ptr)).take()
     })
@@ -126,14 +126,14 @@ fn check(py: Python<'_>, wire_json: &str, dialect: Option<&str>) -> PyResult<Str
 #[pyfunction]
 fn resolve(py: Python<'_>, wire_json: &str) -> PyResult<String> {
     let wire_json = cstr(wire_json)?;
-    py.allow_threads(|| Out(abi::expr_resolve(wire_json.as_ptr())).take())
+    py.detach(|| Out(abi::expr_resolve(wire_json.as_ptr())).take())
 }
 
 /// Parses an ISO 10303-21 population into its structural inventory.
 #[pyfunction]
 fn parse_population(py: Python<'_>, source: &str) -> PyResult<String> {
     let source = cstr(source)?;
-    py.allow_threads(|| Out(abi::expr_parse_population(source.as_ptr())).take())
+    py.detach(|| Out(abi::expr_parse_population(source.as_ptr())).take())
 }
 
 /// Validates a population's records against an entity inventory (a
@@ -141,7 +141,7 @@ fn parse_population(py: Python<'_>, source: &str) -> PyResult<String> {
 #[pyfunction]
 fn validate_population(py: Python<'_>, entities_json: &str, source: &str) -> PyResult<String> {
     let (entities_json, source) = (cstr(entities_json)?, cstr(source)?);
-    py.allow_threads(|| {
+    py.detach(|| {
         Out(abi::expr_validate_population(
             entities_json.as_ptr(),
             source.as_ptr(),
@@ -154,7 +154,7 @@ fn validate_population(py: Python<'_>, entities_json: &str, source: &str) -> PyR
 #[pyfunction]
 fn concat_schema(py: Python<'_>, repository_wire: &str, root_id: &str) -> PyResult<String> {
     let (repository_wire, root_id) = (cstr(repository_wire)?, cstr(root_id)?);
-    py.allow_threads(|| {
+    py.detach(|| {
         Out(abi::expr_concat_schema(
             repository_wire.as_ptr(),
             root_id.as_ptr(),
@@ -173,7 +173,7 @@ fn flatten_schema(
 ) -> PyResult<String> {
     let (repository_wire, root_id, longform_name) =
         (cstr(repository_wire)?, cstr(root_id)?, cstr(longform_name)?);
-    py.allow_threads(|| {
+    py.detach(|| {
         Out(abi::expr_flatten_schema(
             repository_wire.as_ptr(),
             root_id.as_ptr(),
@@ -187,14 +187,14 @@ fn flatten_schema(
 #[pyfunction]
 fn parse_population_recovering(py: Python<'_>, source: &str) -> PyResult<String> {
     let source = cstr(source)?;
-    py.allow_threads(|| Out(abi::expr_parse_population_recovering(source.as_ptr())).take())
+    py.detach(|| Out(abi::expr_parse_population_recovering(source.as_ptr())).take())
 }
 
 /// The eengine-style per-instance cross-reference report.
 #[pyfunction]
 fn xref(py: Python<'_>, schema_source: &str, population_source: &str) -> PyResult<String> {
     let (schema_source, population_source) = (cstr(schema_source)?, cstr(population_source)?);
-    py.allow_threads(|| {
+    py.detach(|| {
         Out(abi::expr_xref(
             schema_source.as_ptr(),
             population_source.as_ptr(),
@@ -207,7 +207,7 @@ fn xref(py: Python<'_>, schema_source: &str, population_source: &str) -> PyResul
 #[pyfunction]
 fn scan_ascii(py: Python<'_>, source: &str, check_remarks: bool) -> PyResult<String> {
     let source = cstr(source)?;
-    py.allow_threads(|| Out(abi::expr_scan_ascii(source.as_ptr(), flag(check_remarks))).take())
+    py.detach(|| Out(abi::expr_scan_ascii(source.as_ptr(), flag(check_remarks))).take())
 }
 
 /// The LSP navigation inventory (declarations + references) of a
@@ -215,7 +215,7 @@ fn scan_ascii(py: Python<'_>, source: &str, check_remarks: bool) -> PyResult<Str
 #[pyfunction]
 fn lsp_inventory(py: Python<'_>, source: &str) -> PyResult<String> {
     let source = cstr(source)?;
-    py.allow_threads(|| Out(abi::expr_lsp_inventory(source.as_ptr())).take())
+    py.detach(|| Out(abi::expr_lsp_inventory(source.as_ptr())).take())
 }
 
 /// `expressir._native`: every function is JSON in / JSON out (or text),

@@ -46,9 +46,9 @@ pub use model_json::model_json;
 use std::sync::OnceLock;
 
 use parsanol::portable::to_parslet_compatible;
-use parsanol::portable::{
-    compile_bytecode, parse_with_vm, AstArena, Grammar, PortableParser, Program, StackDispatch,
-};
+#[cfg(not(target_arch = "wasm32"))]
+use parsanol::portable::{compile_bytecode, parse_with_vm, Program};
+use parsanol::portable::{AstArena, Grammar, PortableParser, StackDispatch};
 
 /// The EXPRESS grammar source at edition 2 — the same .parg file the
 /// Ruby tier ships (`grammar-parg/express-grammar.parg`, serialized
@@ -133,6 +133,9 @@ impl ParsedTree {
     /// rule gate, parsanol-rs#1134/#1143) is the measured faster path
     /// on the SRL corpus. `None` when the compiler declines the
     /// grammar — the walker then serves every parse.
+    ///
+    /// Not built for wasm32: the VM traps there (expressir-rs#279).
+    #[cfg(not(target_arch = "wasm32"))]
     fn vm_program() -> Option<&'static Program> {
         static PROGRAM: OnceLock<Option<Program>> = OnceLock::new();
         PROGRAM
@@ -144,6 +147,9 @@ impl ParsedTree {
     /// available and the parse runs to a full match; `None` hands the
     /// parse to the walker (refusal, short match, or a VM error),
     /// which owns the error surface.
+    ///
+    /// Not built for wasm32: the VM traps there (expressir-rs#279).
+    #[cfg(not(target_arch = "wasm32"))]
     fn parse_vm(source: &str) -> Option<Self> {
         let grammar = grammar();
         let program = Self::vm_program()?;
@@ -184,7 +190,10 @@ impl ParsedTree {
     /// Parse `source` on a stack policy the caller chooses.
     ///
     /// The bytecode VM runs first (it is iterative and ignores the
-    /// stack policy); a VM refusal falls back to the walker, where
+    /// stack policy) on every target except wasm32 — the VM traps in
+    /// the wasm build (expressir-rs#279), so the browser tier stays on
+    /// the walker with its raised call-depth budget below. A VM refusal
+    /// falls back to the walker, where
     /// [`StackDispatch::Worker`] sends every derivation to the engine's
     /// parser stack (the default through [`Self::parse`]) and callers
     /// that provisioned a stack holding the depth budget — parsanol's
@@ -196,6 +205,7 @@ impl ParsedTree {
         source: &str,
         policy: StackDispatch,
     ) -> Result<Self, parsanol::portable::ParseError> {
+        #[cfg(not(target_arch = "wasm32"))]
         if let Some(tree) = Self::parse_vm(source) {
             return Ok(tree);
         }

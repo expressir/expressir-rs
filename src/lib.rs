@@ -46,7 +46,9 @@ pub use model_json::model_json;
 use std::sync::OnceLock;
 
 use parsanol::portable::to_parslet_compatible;
-use parsanol::portable::{AstArena, Grammar, PortableParser, StackDispatch};
+use parsanol::portable::{
+    compile_bytecode, parse_with_vm, AstArena, Grammar, PortableParser, Program, StackDispatch,
+};
 
 /// The EXPRESS grammar source at edition 2 — the same .parg file the
 /// Ruby tier ships (`grammar-parg/express-grammar.parg`, serialized
@@ -126,7 +128,45 @@ pub struct ParsedTree {
 }
 
 impl ParsedTree {
+    /// The embedded grammar's bytecode program, compiled once per
+    /// process: the engine's bytecode VM (success-only memo + adaptive
+    /// rule gate, parsanol-rs#1134/#1143) is the measured faster path
+    /// on the SRL corpus. `None` when the compiler declines the
+    /// grammar — the walker then serves every parse.
+    fn vm_program() -> Option<&'static Program> {
+        static PROGRAM: OnceLock<Option<Program>> = OnceLock::new();
+        PROGRAM
+            .get_or_init(|| compile_bytecode(grammar().clone()).ok())
+            .as_ref()
+    }
+
+    /// Parse `source` with the bytecode VM when its program is
+    /// available and the parse runs to a full match; `None` hands the
+    /// parse to the walker (refusal, short match, or a VM error),
+    /// which owns the error surface.
+    fn parse_vm(source: &str) -> Option<Self> {
+        let grammar = grammar();
+        let program = Self::vm_program()?;
+        let mut arena = Box::new(AstArena::for_input(source.len()));
+        arena.set_input(source.to_string());
+        let result = parse_with_vm(program, source, arena.as_mut()).ok()?;
+        if result.end_pos != source.len() {
+            return None;
+        }
+        let root = to_parslet_compatible(&result.value, arena.as_mut(), source);
+        Some(Self {
+            arena,
+            root,
+            _grammar: grammar,
+        })
+    }
+
     /// Parse `source` into the parslet-shaped AST root plus its arena.
+    ///
+    /// The bytecode VM serves the parse when its program is compiled
+    /// (it is iterative — no native-stack recursion — and its
+    /// explicit-stack machine needs no dispatch worker). A refusal or
+    /// short match falls through to the packrat walk.
     ///
     /// The packrat walk recurses per grammar depth, past the 1 MiB
     /// Windows main-thread stack and past Rust's 2 MiB default for a
@@ -143,17 +183,22 @@ impl ParsedTree {
 
     /// Parse `source` on a stack policy the caller chooses.
     ///
+    /// The bytecode VM runs first (it is iterative and ignores the
+    /// stack policy); a VM refusal falls back to the walker, where
     /// [`StackDispatch::Worker`] sends every derivation to the engine's
-    /// parser stack (the default through [`Self::parse`]); callers that
-    /// provisioned a stack holding the depth budget — parsanol's own
-    /// sizing puts that at 64 MiB to cover both build profiles — pass
-    /// [`StackDispatch::Caller`] and keep the derivation on their
+    /// parser stack (the default through [`Self::parse`]) and callers
+    /// that provisioned a stack holding the depth budget — parsanol's
+    /// own sizing puts that at 64 MiB to cover both build profiles —
+    /// pass [`StackDispatch::Caller`] and keep the derivation on their
     /// thread, skipping the engine's per-parse worker dispatch. The
     /// batch workers do exactly that (see [`crate::batch`]).
     pub fn parse_with_dispatch(
         source: &str,
         policy: StackDispatch,
     ) -> Result<Self, parsanol::portable::ParseError> {
+        if let Some(tree) = Self::parse_vm(source) {
+            return Ok(tree);
+        }
         let grammar = grammar();
         let mut arena = Box::new(AstArena::for_input(source.len()));
         arena.set_input(source.to_string());

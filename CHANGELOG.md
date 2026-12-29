@@ -13,6 +13,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Other
 
+- Release v2.5.26 ([#270](https://github.com/expressir/expressir-rs/pull/270)) by @[object]
+
+### Fixed
+
+- Bump pyo3 0.22 -> 0.29 (Dependabot security alerts) ([#269](https://github.com/expressir/expressir-rs/pull/269)) by @[object]
+
+### Other
+
 - SRL-corpus parity gate and cold-open/edit bench ([#254](https://github.com/expressir/expressir-rs/pull/254)) ([#265](https://github.com/expressir/expressir-rs/pull/265)) by @[object]
 - Adopt the parsanol bytecode VM for ParsedTree::parse (parsanol 1.8.33, rs#1134) ([#264](https://github.com/expressir/expressir-rs/pull/264)) by @[object]
 

@@ -1135,12 +1135,12 @@ impl<'a> Ctx<'a> {
 
     // ---- string references + unresolved refs ----
 
-    // eeng check-string-reference / check-string-no-entity /
-    // check-string-no-attribute: string literals in the reference
-    // shape 'SCHEMA.ITEM[.ATTRIBUTE]' must name a schema known in
-    // the repository and an item (and attribute) declared in it; any
-    // other literal must use only the reference character set
-    // (A-Z, 0-9, '_' and '.').
+    // eeng check-string-reference / check-string-no-schema /
+    // check-string-no-entity / check-string-no-attribute: string
+    // literals in the reference shape 'SCHEMA.ITEM[.ATTRIBUTE]' must
+    // name a schema known in the repository and an item (and
+    // attribute) declared in it; any other literal must use only the
+    // reference character set (A-Z, 0-9, '_' and '.').
     fn check_string_references(&mut self, schema: usize) {
         let root = self.schema_ptr(schema).to_string();
         let mut literals = Vec::new();
@@ -1163,10 +1163,21 @@ impl<'a> Ctx<'a> {
                 continue;
             }
             let folded_schema = safe_downcase(parts[0]);
-            let Some(&target) = self.by_name.get(folded_schema.as_str()).and_then(|g| {
+            let target = self.by_name.get(folded_schema.as_str()).and_then(|g| {
                 g.iter()
-                    .find(|&&i| safe_downcase(&self.schemas[i].1) == folded_schema)
-            }) else {
+                    .copied()
+                    .find(|&i| safe_downcase(&self.schemas[i].1) == folded_schema)
+            });
+            let Some(target) = target else {
+                self.note(
+                    "check_string_no_schema",
+                    "warning",
+                    schema,
+                    format!(
+                        "string '{value}' references schema '{}' which is not declared in the repository",
+                        parts[0]
+                    ),
+                );
                 continue;
             };
 

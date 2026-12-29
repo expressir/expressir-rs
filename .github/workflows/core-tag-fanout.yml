@@ -1,0 +1,260 @@
+# Core-tag fan-out (expressir-rs#271).
+#
+# Release tags (v*) are cut by release-plz when a release PR merges. The
+# binding repositories — expressir-py and expressir-ts — consume this crate
+# through a git submodule pinned at `expressir-rs/`; each release tag fans
+# out into a submodule-bump PR in both binding repos:
+#
+#   - the `expressir-rs` gitlink advances to the tagged commit SHA;
+#   - `.gitmodules` is repaired to
+#     https://github.com/expressir/expressir-rs.git when it still points at
+#     the legacy lutaml/expressir-rs URL.
+#
+# Auth: EXPRESSIR_CI_PAT_TOKEN (the org token — the workflow's own
+# GITHUB_TOKEN cannot push to another repository). The bump commits carry
+# the token owner's own GitHub identity.
+#
+# Idempotent: a binding already at the tagged commit (with the org URL) is
+# skipped, and an existing bump branch or open bump PR is left in place.
+#
+# Only release tags fan out: legacy v0.1.x ext-pin tags are lightweight
+# tags on engine commits whose Cargo.toml still carries the previous
+# version, whereas a release tag matches the crate version at the tagged
+# commit (v2.5.25 <-> version = "2.5.25").
+#
+# Manual dispatch: pass `tag` (e.g. v2.5.25) and optionally `dry_run`.
+
+name: Core-tag fan-out
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to fan out (e.g. v2.5.25)"
+        required: true
+        type: string
+      dry_run:
+        description: "Plan only: show the bump without pushing or opening PRs"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: core-tag-fanout-${{ inputs.tag || github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  resolve:
+    name: Resolve the release tag
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.resolve.outputs.tag }}
+      sha: ${{ steps.resolve.outputs.sha }}
+      is_release: ${{ steps.resolve.outputs.is_release }}
+    steps:
+      - name: Check out expressir-rs
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Resolve the tag commit and confirm it is a release tag
+        id: resolve
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            tag="$INPUT_TAG"
+          else
+            tag="$EVENT_REF_NAME"
+          fi
+          if [ -z "$tag" ]; then
+            echo "::error::workflow_dispatch requires the tag input (e.g. v2.5.25)"
+            exit 1
+          fi
+          case "$tag" in
+            v*) ;;
+            *)
+              echo "::error::${tag} is not a v* tag"
+              exit 1
+              ;;
+          esac
+          if ! git rev-parse --verify --quiet "refs/tags/${tag}^{commit}" > /dev/null; then
+            git fetch --quiet --tags --force origin
+          fi
+          if ! git rev-parse --verify --quiet "refs/tags/${tag}^{commit}" > /dev/null; then
+            echo "::error::tag ${tag} does not exist in ${GITHUB_REPOSITORY}"
+            exit 1
+          fi
+          sha="$(git rev-parse "refs/tags/${tag}^{commit}")"
+          version="$(git show "${sha}:Cargo.toml" | awk -F'"' '/^version = "/ { print $2; exit }')"
+          if [ "v${version}" != "$tag" ]; then
+            echo "::notice::${tag} points at ${sha}, whose Cargo.toml is version ${version}; not a release tag (legacy v0.1.x ext-pin tags also land here), skipping the fan-out."
+            is_release=false
+          else
+            echo "Release tag ${tag} -> ${sha} (crate version ${version})"
+            is_release=true
+          fi
+          {
+            echo "tag=${tag}"
+            echo "sha=${sha}"
+            echo "is_release=${is_release}"
+          } >> "$GITHUB_OUTPUT"
+
+  fanout:
+    name: Bump expressir-rs in ${{ matrix.repo }}
+    needs: resolve
+    if: needs.resolve.outputs.is_release == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - repo: expressir-py
+            note: "The engine is built from the submodule at CI and publish time."
+          - repo: expressir-ts
+            note: "The vendored wasm (vendor/expressir-wasm) is rebuilt from the submodule pin by CI and publish (npm run refresh-wasm)."
+    env:
+      GH_TOKEN: ${{ secrets.EXPRESSIR_CI_PAT_TOKEN }}
+      TARGET: expressir/${{ matrix.repo }}
+      SUBMODULE: expressir-rs
+      TAG: ${{ needs.resolve.outputs.tag }}
+      SHA: ${{ needs.resolve.outputs.sha }}
+      BRANCH: chore/engine-${{ needs.resolve.outputs.tag }}
+      DRY_RUN: ${{ inputs.dry_run == true }}
+      NOTE: ${{ matrix.note }}
+    steps:
+      - name: Check out the binding repository
+        run: |
+          set -euo pipefail
+          if [ -z "${GH_TOKEN:-}" ]; then
+            echo "::error::EXPRESSIR_CI_PAT_TOKEN is not set; it is required to push to ${TARGET} and open its PR."
+            exit 1
+          fi
+          work="${RUNNER_TEMP}/fanout-${TARGET##*/}"
+          # shellcheck disable=SC2016 # ${GH_TOKEN} expands inside the credential helper at run time
+          git -c credential.helper='!f() { echo username=x-access-token; echo "password=${GH_TOKEN}"; }; f' \
+            clone --quiet "https://github.com/${TARGET}.git" "$work"
+          echo "Cloned ${TARGET} to ${work}"
+
+      - name: Plan the bump (idempotency checks)
+        id: plan
+        run: |
+          set -euo pipefail
+          work="${RUNNER_TEMP}/fanout-${TARGET##*/}"
+          cd "$work"
+          git fetch --quiet origin
+
+          base_sha="$(git ls-tree origin/main -- "$SUBMODULE" | awk '{print $3}')"
+          legacy_url=false
+          if git show origin/main:.gitmodules | grep -q 'lutaml/expressir-rs'; then
+            legacy_url=true
+          fi
+          if [ "$base_sha" = "$SHA" ] && [ "$legacy_url" = false ]; then
+            echo "::notice::${TARGET} main already pins ${SUBMODULE} at ${SHA} with the expressir org URL; nothing to do."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          pr_number="$(gh pr list --repo "$TARGET" --head "$BRANCH" --state open --json number --jq '.[0].number // empty')"
+          if [ -n "$pr_number" ]; then
+            echo "::notice::${TARGET} already has open PR #${pr_number} for ${BRANCH}; skipping."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ -n "$(git ls-remote --heads origin "refs/heads/${BRANCH}")" ]; then
+            echo "::notice::${TARGET} already has the branch ${BRANCH}; leaving it in place and skipping."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          git checkout --quiet -B "$BRANCH" origin/main
+          git update-index --cacheinfo 160000 "$SHA" "$SUBMODULE"
+          fix_url=false
+          if [ "$legacy_url" = true ]; then
+            git config -f .gitmodules "submodule.${SUBMODULE}.url" \
+              "https://github.com/expressir/${SUBMODULE}.git"
+            git add .gitmodules
+            fix_url=true
+          fi
+          if git diff --cached --quiet; then
+            echo "::notice::${TARGET}: nothing staged for ${BRANCH}; skipping."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "Staged changes for ${TARGET} (${BRANCH}):"
+          git diff --cached --stat
+          if [ "$DRY_RUN" = "true" ]; then
+            echo "::notice::dry run — the staged diff:"
+            git diff --cached
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          {
+            echo "skip=false"
+            echo "fix_url=${fix_url}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Commit and push the bump branch
+        if: steps.plan.outputs.skip != 'true'
+        run: |
+          set -euo pipefail
+          work="${RUNNER_TEMP}/fanout-${TARGET##*/}"
+          cd "$work"
+
+          # Use the real account that owns the org token (its GitHub noreply
+          # address) — never an invented identity.
+          login="$(gh api user --jq .login)"
+          uid="$(gh api user --jq .id)"
+          name="$(gh api user --jq 'if (.name // "") == "" then .login else .name end')"
+          git config user.name "$name"
+          git config user.email "${uid}+${login}@users.noreply.github.com"
+
+          git commit --quiet \
+            -m "Engine ${TAG} rides: bump the expressir-rs submodule" \
+            -m "Advance the expressir-rs submodule to ${SHA} (${TAG}) and point .gitmodules at the expressir org URL when it still carried the legacy lutaml URL. Opened by the expressir-rs core-tag fan-out workflow (expressir/expressir-rs#271)."
+          # shellcheck disable=SC2016 # ${GH_TOKEN} expands inside the credential helper at run time
+          git -c credential.helper='!f() { echo username=x-access-token; echo "password=${GH_TOKEN}"; }; f' \
+            push --quiet origin "HEAD:refs/heads/${BRANCH}"
+          echo "Pushed ${BRANCH} to ${TARGET}."
+
+      - name: Open the pull request
+        if: steps.plan.outputs.skip != 'true'
+        env:
+          FIX_URL: ${{ steps.plan.outputs.fix_url }}
+        run: |
+          set -euo pipefail
+          pr_number="$(gh pr list --repo "$TARGET" --head "$BRANCH" --state open --json number --jq '.[0].number // empty')"
+          if [ -n "$pr_number" ]; then
+            echo "::notice::${TARGET} already has open PR #${pr_number} for ${BRANCH}; leaving it in place."
+            exit 0
+          fi
+          body="${RUNNER_TEMP}/fanout-pr-${TARGET##*/}.md"
+          {
+            printf '%s\n\n' '## Summary'
+            printf 'Automated core-tag fan-out from the expressir-rs release %s ([release notes](https://github.com/expressir/expressir-rs/releases/tag/%s)).\n\n' "$TAG" "$TAG"
+            printf '%s\n' "- Advances the expressir-rs submodule pointer to ${SHA}, the commit of tag ${TAG}."
+            if [ "${FIX_URL:-false}" = true ]; then
+              printf '%s\n' '- Points .gitmodules at https://github.com/expressir/expressir-rs.git (the legacy lutaml URL is repaired).'
+            fi
+            if [ -n "${NOTE:-}" ]; then
+              printf '%s\n' "- Note: ${NOTE}"
+            fi
+            printf '\n%s\n\n' '## Test plan'
+            printf '%s\n\n' '- [ ] CI'
+            printf '%s\n' '_Opened by the expressir-rs core-tag fan-out workflow (expressir/expressir-rs#271)._'
+          } > "$body"
+          gh pr create --repo "$TARGET" --base main --head "$BRANCH" \
+            --title "Engine ${TAG} rides: bump the expressir-rs submodule" \
+            --body-file "$body"

@@ -8,14 +8,23 @@
 #   - the `expressir-rs` gitlink advances to the tagged commit SHA;
 #   - `.gitmodules` is repaired to
 #     https://github.com/expressir/expressir-rs.git when it still points at
-#     the legacy lutaml/expressir-rs URL.
+#     the legacy lutaml/expressir-rs URL;
+#   - for expressir-ts, the vendored wasm under `vendor/expressir-wasm` is
+#     rebuilt on the runner from the pinned submodule (`npm run
+#     refresh-wasm`) and committed in a second commit — the binding's CI
+#     verifies the committed BUILT_FROM against the pinned submodule commit
+#     before rebuilding, so a pointer-only bump fails its check.
 #
 # Auth: EXPRESSIR_CI_PAT_TOKEN (the org token — the workflow's own
 # GITHUB_TOKEN cannot push to another repository). The bump commits carry
 # the token owner's own GitHub identity.
 #
-# Idempotent: a binding already at the tagged commit (with the org URL) is
-# skipped, and an existing bump branch or open bump PR is left in place.
+# Idempotent: a binding whose main already carries the tagged commit, the
+# org URL, and (for expressir-ts) a vendored wasm matching the commit is
+# skipped. When the bump branch (`chore/engine-<tag>`) or its PR already
+# exists, the branch is rebuilt from main and force-updated with a lease,
+# and the open PR is updated in place — so a re-dispatch repairs a stale
+# run; a new PR is opened only when none exists.
 #
 # Only release tags fan out: legacy v0.1.x ext-pin tags are lightweight
 # tags on engine commits whose Cargo.toml still carries the previous
@@ -122,13 +131,16 @@ jobs:
       matrix:
         include:
           - repo: expressir-py
+            vendor: false
             note: "The engine is built from the submodule at CI and publish time."
           - repo: expressir-ts
-            note: "The vendored wasm (vendor/expressir-wasm) is rebuilt from the submodule pin by CI and publish (npm run refresh-wasm)."
+            vendor: true
+            note: "The vendored wasm (vendor/expressir-wasm) is refreshed from the pinned engine on the runner and committed so the binding's vendor check passes."
     env:
       GH_TOKEN: ${{ secrets.EXPRESSIR_CI_PAT_TOKEN }}
       TARGET: expressir/${{ matrix.repo }}
       SUBMODULE: expressir-rs
+      VENDOR: ${{ matrix.vendor }}
       TAG: ${{ needs.resolve.outputs.tag }}
       SHA: ${{ needs.resolve.outputs.sha }}
       BRANCH: chore/engine-${{ needs.resolve.outputs.tag }}
@@ -161,22 +173,36 @@ jobs:
           if git show origin/main:.gitmodules | grep -q 'lutaml/expressir-rs'; then
             legacy_url=true
           fi
-          if [ "$base_sha" = "$SHA" ] && [ "$legacy_url" = false ]; then
-            echo "::notice::${TARGET} main already pins ${SUBMODULE} at ${SHA} with the expressir org URL; nothing to do."
+          needs_bump=false
+          if [ "$base_sha" != "$SHA" ] || [ "$legacy_url" = true ]; then
+            needs_bump=true
+          fi
+          needs_vendor=false
+          if [ "$VENDOR" = "true" ]; then
+            vendor_pin="$(git show "origin/main:vendor/expressir-wasm/BUILT_FROM" 2>/dev/null | awk 'NR == 1 { print; exit }' || true)"
+            if [ "$vendor_pin" != "$SHA" ]; then
+              needs_vendor=true
+            fi
+          fi
+          if [ "$needs_bump" = false ] && [ "$needs_vendor" = false ]; then
+            if [ "$VENDOR" = "true" ]; then
+              echo "::notice::${TARGET} main already pins ${SUBMODULE} at ${SHA} with the expressir org URL and a matching vendored wasm; nothing to do."
+            else
+              echo "::notice::${TARGET} main already pins ${SUBMODULE} at ${SHA} with the expressir org URL; nothing to do."
+            fi
             echo "skip=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
           pr_number="$(gh pr list --repo "$TARGET" --head "$BRANCH" --state open --json number --jq '.[0].number // empty')"
-          if [ -n "$pr_number" ]; then
-            echo "::notice::${TARGET} already has open PR #${pr_number} for ${BRANCH}; skipping."
-            echo "skip=true" >> "$GITHUB_OUTPUT"
-            exit 0
+          lease_sha="$(git ls-remote --heads origin "refs/heads/${BRANCH}" | awk '{print $1}')"
+          branch_exists=false
+          if [ -n "$lease_sha" ]; then
+            branch_exists=true
+            echo "::notice::${TARGET}: branch ${BRANCH} already exists at ${lease_sha}; it will be rebuilt from main and force-updated if it differs."
           fi
-          if [ -n "$(git ls-remote --heads origin "refs/heads/${BRANCH}")" ]; then
-            echo "::notice::${TARGET} already has the branch ${BRANCH}; leaving it in place and skipping."
-            echo "skip=true" >> "$GITHUB_OUTPUT"
-            exit 0
+          if [ -n "$pr_number" ]; then
+            echo "::notice::${TARGET}: open PR #${pr_number} exists for ${BRANCH}; it will be updated in place if its body changed."
           fi
 
           git checkout --quiet -B "$BRANCH" origin/main
@@ -188,26 +214,50 @@ jobs:
             git add .gitmodules
             fix_url=true
           fi
-          if git diff --cached --quiet; then
-            echo "::notice::${TARGET}: nothing staged for ${BRANCH}; skipping."
-            echo "skip=true" >> "$GITHUB_OUTPUT"
-            exit 0
+          bump_changes=false
+          if ! git diff --cached --quiet; then
+            bump_changes=true
+            echo "Staged changes for ${TARGET} (${BRANCH}):"
+            git diff --cached --stat
           fi
-          echo "Staged changes for ${TARGET} (${BRANCH}):"
-          git diff --cached --stat
           if [ "$DRY_RUN" = "true" ]; then
-            echo "::notice::dry run — the staged diff:"
+            echo "::notice::dry run — the staged bump diff:"
             git diff --cached
+            if [ "$VENDOR" = "true" ]; then
+              echo "::notice::dry run — the vendored wasm refresh (vendor/expressir-wasm) is built on a real run."
+            fi
             echo "skip=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           {
             echo "skip=false"
             echo "fix_url=${fix_url}"
+            echo "bump_changes=${bump_changes}"
+            echo "branch_exists=${branch_exists}"
+            echo "lease_sha=${lease_sha}"
           } >> "$GITHUB_OUTPUT"
 
-      - name: Commit and push the bump branch
+      - name: Install the Rust wasm target (expressir-ts)
+        if: matrix.repo == 'expressir-ts' && steps.plan.outputs.skip != 'true'
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Install wasm-pack (expressir-ts)
+        if: matrix.repo == 'expressir-ts' && steps.plan.outputs.skip != 'true'
+        uses: jetli/wasm-pack-action@v0.4.0
+
+      - name: Install Node (expressir-ts)
+        if: matrix.repo == 'expressir-ts' && steps.plan.outputs.skip != 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Commit, build the vendor (expressir-ts), and push
         if: steps.plan.outputs.skip != 'true'
+        env:
+          BRANCH_EXISTS: ${{ steps.plan.outputs.branch_exists }}
+          LEASE_SHA: ${{ steps.plan.outputs.lease_sha }}
         run: |
           set -euo pipefail
           work="${RUNNER_TEMP}/fanout-${TARGET##*/}"
@@ -221,32 +271,81 @@ jobs:
           git config user.name "$name"
           git config user.email "${uid}+${login}@users.noreply.github.com"
 
-          git commit --quiet \
-            -m "Engine ${TAG} rides: bump the expressir-rs submodule" \
-            -m "Advance the expressir-rs submodule to ${SHA} (${TAG}) and point .gitmodules at the expressir org URL when it still carried the legacy lutaml URL. Opened by the expressir-rs core-tag fan-out workflow (expressir/expressir-rs#271)."
-          # shellcheck disable=SC2016 # ${GH_TOKEN} expands inside the credential helper at run time
-          git -c credential.helper='!f() { echo username=x-access-token; echo "password=${GH_TOKEN}"; }; f' \
-            push --quiet origin "HEAD:refs/heads/${BRANCH}"
-          echo "Pushed ${BRANCH} to ${TARGET}."
+          if git diff --cached --quiet; then
+            echo "::notice::${TARGET}: no submodule bump staged (main already pins ${SHA}); continuing with the vendored wasm refresh."
+          else
+            git commit --quiet \
+              -m "Engine ${TAG} rides: bump the expressir-rs submodule" \
+              -m "Advance the expressir-rs submodule to ${SHA} (${TAG}) and point .gitmodules at the expressir org URL when it still carried the legacy lutaml URL. Opened by the expressir-rs core-tag fan-out workflow (expressir/expressir-rs#271)."
+          fi
 
-      - name: Open the pull request
+          if [ "$VENDOR" = "true" ]; then
+            # expressir-ts commits the built wasm under vendor/expressir-wasm
+            # and its CI verifies BUILT_FROM against the pinned submodule
+            # commit before rebuilding — so the vendor must move in this PR.
+            git submodule update --init --recursive --quiet
+            checked_out="$(git -C "$SUBMODULE" rev-parse HEAD)"
+            if [ "$checked_out" != "$SHA" ]; then
+              echo "::error::the ${SUBMODULE} submodule checked out ${checked_out}, expected ${SHA}"
+              exit 1
+            fi
+            npm ci || npm install
+            npm run refresh-wasm
+            built_from="$(awk 'NR == 1 { print; exit }' vendor/expressir-wasm/BUILT_FROM | tr -d '\r')"
+            if [ "$built_from" != "$SHA" ]; then
+              echo "::error::vendor/expressir-wasm/BUILT_FROM is ${built_from}, expected ${SHA}"
+              exit 1
+            fi
+            git add vendor/expressir-wasm
+            if git diff --cached --quiet; then
+              echo "::notice::${TARGET}: vendor/expressir-wasm already matches ${SHA}; no vendor commit."
+            else
+              git diff --cached --stat
+              git commit --quiet \
+                -m "Engine ${TAG} rides: refresh the vendored wasm" \
+                -m "Rebuild vendor/expressir-wasm from the expressir-rs submodule at ${SHA} (${TAG}) with npm run refresh-wasm so the committed vendor matches the new pin. Opened by the expressir-rs core-tag fan-out workflow (expressir/expressir-rs#271)."
+            fi
+          fi
+
+          if [ "${BRANCH_EXISTS:-false}" = "true" ]; then
+            git fetch --quiet origin "+refs/heads/${BRANCH}:refs/remotes/origin/${BRANCH}"
+            if git diff --quiet "refs/remotes/origin/${BRANCH}" HEAD; then
+              echo "::notice::${TARGET}: ${BRANCH} already carries this bump; leaving it in place."
+            else
+              # shellcheck disable=SC2016 # ${GH_TOKEN} expands inside the credential helper at run time
+              git -c credential.helper='!f() { echo username=x-access-token; echo "password=${GH_TOKEN}"; }; f' \
+                push --quiet --force-with-lease="refs/heads/${BRANCH}:${LEASE_SHA:?}" \
+                origin "HEAD:refs/heads/${BRANCH}"
+              echo "Force-updated ${BRANCH} in ${TARGET} (expected ${LEASE_SHA})."
+            fi
+          else
+            # shellcheck disable=SC2016 # ${GH_TOKEN} expands inside the credential helper at run time
+            git -c credential.helper='!f() { echo username=x-access-token; echo "password=${GH_TOKEN}"; }; f' \
+              push --quiet origin "HEAD:refs/heads/${BRANCH}"
+            echo "Pushed ${BRANCH} to ${TARGET}."
+          fi
+
+      - name: Open or update the pull request
         if: steps.plan.outputs.skip != 'true'
         env:
           FIX_URL: ${{ steps.plan.outputs.fix_url }}
+          BUMP_CHANGES: ${{ steps.plan.outputs.bump_changes }}
         run: |
           set -euo pipefail
-          pr_number="$(gh pr list --repo "$TARGET" --head "$BRANCH" --state open --json number --jq '.[0].number // empty')"
-          if [ -n "$pr_number" ]; then
-            echo "::notice::${TARGET} already has open PR #${pr_number} for ${BRANCH}; leaving it in place."
-            exit 0
-          fi
           body="${RUNNER_TEMP}/fanout-pr-${TARGET##*/}.md"
           {
             printf '%s\n\n' '## Summary'
             printf 'Automated core-tag fan-out from the expressir-rs release %s ([release notes](https://github.com/expressir/expressir-rs/releases/tag/%s)).\n\n' "$TAG" "$TAG"
-            printf '%s\n' "- Advances the expressir-rs submodule pointer to ${SHA}, the commit of tag ${TAG}."
+            if [ "${BUMP_CHANGES:-true}" = true ]; then
+              printf '%s\n' "- Advances the expressir-rs submodule pointer to ${SHA}, the commit of tag ${TAG}."
+            else
+              printf '%s\n' "- The expressir-rs submodule already pinned ${SHA}, the commit of tag ${TAG}."
+            fi
             if [ "${FIX_URL:-false}" = true ]; then
               printf '%s\n' '- Points .gitmodules at https://github.com/expressir/expressir-rs.git (the legacy lutaml URL is repaired).'
+            fi
+            if [ "$VENDOR" = "true" ]; then
+              printf '%s\n' '- Refreshes the vendored wasm under vendor/expressir-wasm from the pinned engine (npm run refresh-wasm), so the committed vendor matches the new pin.'
             fi
             if [ -n "${NOTE:-}" ]; then
               printf '%s\n' "- Note: ${NOTE}"
@@ -255,6 +354,19 @@ jobs:
             printf '%s\n\n' '- [ ] CI'
             printf '%s\n' '_Opened by the expressir-rs core-tag fan-out workflow (expressir/expressir-rs#271)._'
           } > "$body"
+
+          pr_number="$(gh pr list --repo "$TARGET" --head "$BRANCH" --state open --json number --jq '.[0].number // empty')"
+          if [ -n "$pr_number" ]; then
+            current="$(gh pr view "$pr_number" --repo "$TARGET" --json body --jq .body)"
+            desired="$(cat "$body")"
+            if [ "$current" != "$desired" ]; then
+              gh pr edit "$pr_number" --repo "$TARGET" --body-file "$body"
+              echo "Updated the body of ${TARGET}#${pr_number}."
+            else
+              echo "::notice::${TARGET} already has open PR #${pr_number} for ${BRANCH}; body is current."
+            fi
+            exit 0
+          fi
           gh pr create --repo "$TARGET" --base main --head "$BRANCH" \
             --title "Engine ${TAG} rides: bump the expressir-rs submodule" \
             --body-file "$body"

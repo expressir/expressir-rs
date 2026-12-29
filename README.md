@@ -67,14 +67,20 @@ release tag (`v*`, the release-plz tag matching the crate version) is
 pushed, the
 [core-tag fan-out](.github/workflows/core-tag-fanout.yml) workflow opens a
 submodule-bump PR in each binding repository: the gitlink advances to the
-tagged commit and `.gitmodules` is pointed at
+tagged commit, `.gitmodules` is pointed at
 `https://github.com/expressir/expressir-rs.git` when it still carries the
-legacy `lutaml` URL. The workflow authenticates with the org
-`EXPRESSIR_CI_PAT_TOKEN` secret, skips bindings already at the tagged
-commit, and leaves existing bump branches/PRs in place. Legacy `v0.1.x`
-ext-pin tags (whose commit does not carry the matching crate version) do
-not fan out. Run it by hand with `workflow_dispatch` (`tag`, plus
-`dry_run: true` to preview the bump without pushing or opening PRs).
+legacy `lutaml` URL, and for `expressir-ts` the vendored wasm under
+`vendor/expressir-wasm` is rebuilt on the runner (`npm run refresh-wasm`)
+and committed in a second commit so the binding's vendor check passes. The
+workflow authenticates with the org `EXPRESSIR_CI_PAT_TOKEN` secret and
+skips a binding whose main already carries the tagged commit, the org URL,
+and (for `expressir-ts`) a vendored wasm matching the pin. Re-running for a
+tag whose bump branch or PR already exists rebuilds the branch from main
+and force-updates it (with a lease), updating the open PR in place; a new
+PR is opened only when none exists. Legacy `v0.1.x` ext-pin tags (whose
+commit does not carry the matching crate version) do not fan out. Run it by
+hand with `workflow_dispatch` (`tag`, plus `dry_run: true` to preview the
+bump without pushing or opening PRs).
 
 ## License
 

@@ -13,6 +13,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Other
 
+- Release v2.5.24 ([#261](https://github.com/expressir/expressir-rs/pull/261)) by @[object]
+- Expressir org URLs, EXPRESSIR_CI_PAT_TOKEN; grammar sync from expressir/expressir ([#262](https://github.com/expressir/expressir-rs/pull/262)) by @[object]
+
+### Added
+
+- IncrementalSession — edit-driven re-parse with wire parity ([#254](https://github.com/expressir/expressir-rs/pull/254)) ([#260](https://github.com/expressir/expressir-rs/pull/260)) by @[object]
+
+### Other
+
 - Expressir org URLs, EXPRESSIR_CI_PAT_TOKEN; grammar sync from expressir/expressir ([#262](https://github.com/expressir/expressir-rs/pull/262)) by @[object]
 
 ### Other

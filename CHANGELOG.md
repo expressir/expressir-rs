@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Other
 
+- Release v2.5.27 ([#275](https://github.com/expressir/expressir-rs/pull/275)) by @[object]
+- Emit check_string_no_schema for unknown schema prefixes (expressir#982) ([#274](https://github.com/expressir/expressir-rs/pull/274)) by @[object]
+- Core-tag fan-out — submodule-bump PRs in expressir-py/expressir-ts on release ([#271](https://github.com/expressir/expressir-rs/pull/271)) ([#273](https://github.com/expressir/expressir-rs/pull/273)) by @[object]
+
+### Other
+
 - Emit check_string_no_schema for unknown schema prefixes (expressir#982) ([#274](https://github.com/expressir/expressir-rs/pull/274)) by @[object]
 - Core-tag fan-out — submodule-bump PRs in expressir-py/expressir-ts on release ([#271](https://github.com/expressir/expressir-rs/pull/271)) ([#273](https://github.com/expressir/expressir-rs/pull/273)) by @[object]
 

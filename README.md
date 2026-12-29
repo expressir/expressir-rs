@@ -1,11 +1,11 @@
 # expressir-rs
 
-The Rust core for [expressir](https://github.com/lutaml/expressir): EXPRESS
+The Rust core for [expressir](https://github.com/expressir/expressir): EXPRESS
 (ISO 10303-11) schema parsing and lutaml wire-model emission on
 [parsanol](https://github.com/parsanol/parsanol-rs).
 
-[![License](https://img.shields.io/github/license/lutaml/expressir-rs.svg)](https://github.com/lutaml/expressir-rs/blob/main/LICENSE)
-[![CI](https://github.com/lutaml/expressir-rs/actions/workflows/ci.yml/badge.svg)](https://github.com/lutaml/expressir-rs/actions/workflows/ci.yml)
+[![License](https://img.shields.io/github/license/lutaml/expressir-rs.svg)](https://github.com/expressir/expressir-rs/blob/main/LICENSE)
+[![CI](https://github.com/expressir/expressir-rs/actions/workflows/ci.yml/badge.svg)](https://github.com/expressir/expressir-rs/actions/workflows/ci.yml)
 
 ## Purpose
 

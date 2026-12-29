@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Keep the bytecode VM off wasm32 by @[object]
+
+### Other
+
+- Core-tag fan-out — refresh the expressir-ts vendored wasm and repair bump branches ([#271](https://github.com/expressir/expressir-rs/pull/271)) ([#276](https://github.com/expressir/expressir-rs/pull/276)) by @[object]
+
 ### Other
 
 - Emit check_string_no_schema for unknown schema prefixes (expressir#982) ([#274](https://github.com/expressir/expressir-rs/pull/274)) by @[object]

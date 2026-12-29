@@ -19,6 +19,11 @@
 # GITHUB_TOKEN cannot push to another repository). The bump commits carry
 # the token owner's own GitHub identity.
 #
+# PR lookups and body updates use the REST API (`gh api`), not `gh pr
+# view`/`gh pr list`/`gh pr edit`: those issue GraphQL queries that request
+# the author `login` field, which needs `read:org` — a scope the org PAT
+# does not carry.
+#
 # Idempotent: a binding whose main already carries the tagged commit, the
 # org URL, and (for expressir-ts) a vendored wasm matching the commit is
 # skipped. When the bump branch (`chore/engine-<tag>`) or its PR already
@@ -194,7 +199,7 @@ jobs:
             exit 0
           fi
 
-          pr_number="$(gh pr list --repo "$TARGET" --head "$BRANCH" --state open --json number --jq '.[0].number // empty')"
+          pr_number="$(gh api "repos/${TARGET}/pulls?head=${TARGET%%/*}:${BRANCH}&state=open" --jq '.[0].number // empty')"
           lease_sha="$(git ls-remote --heads origin "refs/heads/${BRANCH}" | awk '{print $1}')"
           branch_exists=false
           if [ -n "$lease_sha" ]; then
@@ -355,12 +360,13 @@ jobs:
             printf '%s\n' '_Opened by the expressir-rs core-tag fan-out workflow (expressir/expressir-rs#271)._'
           } > "$body"
 
-          pr_number="$(gh pr list --repo "$TARGET" --head "$BRANCH" --state open --json number --jq '.[0].number // empty')"
+          pr_number="$(gh api "repos/${TARGET}/pulls?head=${TARGET%%/*}:${BRANCH}&state=open" --jq '.[0].number // empty')"
           if [ -n "$pr_number" ]; then
-            current="$(gh pr view "$pr_number" --repo "$TARGET" --json body --jq .body)"
+            current="$(gh api "repos/${TARGET}/pulls/${pr_number}" --jq '.body // ""')"
             desired="$(cat "$body")"
             if [ "$current" != "$desired" ]; then
-              gh pr edit "$pr_number" --repo "$TARGET" --body-file "$body"
+              jq -Rs '{body: .}' "$body" \
+                | gh api --method PATCH "repos/${TARGET}/pulls/${pr_number}" --input - > /dev/null
               echo "Updated the body of ${TARGET}#${pr_number}."
             else
               echo "::notice::${TARGET} already has open PR #${pr_number} for ${BRANCH}; body is current."

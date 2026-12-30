@@ -148,7 +148,7 @@ checksum = "00d174d5400e5e8fd687ad1049e2f578285fa914201b1af7e8b112a4546bd826"
 
 [[package]]
 name = "expressir"
-version = "2.5.29"
+version = "2.5.30"
 dependencies = [
  "bincode",
  "parsanol",
@@ -305,9 +305,9 @@ dependencies = [
 
 [[package]]
 name = "parsanol-derive"
-version = "1.8.35"
+version = "1.8.37"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0ffe447381256568b7dc71ff447c226a681aa6f86f4f2f5fd9fb0d6cec856333"
+checksum = "25e649c68ecb9314aa01a2e20a7e22ec2496cad919517ccb0d2a0dbf46a4dd4b"
 dependencies = [
  "proc-macro2",
  "quote",

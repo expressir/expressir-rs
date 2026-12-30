@@ -7,7 +7,7 @@ use serde_json::Value;
 
 use parsanol::portable::{AstArena, AstNode};
 
-use crate::walk::{hash_get, hash_pairs, nested_text};
+use crate::walk::{hash_get, hash_iter, nested_text};
 
 use super::{
     attach_offset, children_of, node, obj, put, simple_ref, CLASS_SIMPLE_REFERENCE, REF_ID_KEYS,
@@ -35,8 +35,8 @@ pub(crate) const CLASS_ONEOF_SUPERTYPE: &str =
 pub(crate) fn build(arena: &AstArena, n: &AstNode) -> Option<Value> {
     match n {
         AstNode::Hash { .. } => {
-            for (key, value) in hash_pairs(arena, n) {
-                if let Some(mut v) = build_key(arena, &key, &value) {
+            for (key, value) in hash_iter(arena, n) {
+                if let Some(mut v) = build_key(arena, key, &value) {
                     attach_offset(arena, &value, &mut v);
                     return Some(v);
                 }
@@ -187,10 +187,7 @@ fn fold_rhs(arena: &AstArena, rhs: Option<AstNode>, first: Value, kind: &str) ->
 /// nesting ({operator: {addLikeOp: {...}}} → {op_plus: {...}}).
 fn single_child(arena: &AstArena, n: &AstNode) -> Option<AstNode> {
     match n {
-        AstNode::Hash { .. } => match hash_pairs(arena, n).as_slice() {
-            [(_, v)] => Some(v.clone()),
-            _ => None,
-        },
+        AstNode::Hash { length: 1, .. } => hash_iter(arena, n).next().map(|(_, v)| v),
         _ => None,
     }
 }
@@ -400,8 +397,8 @@ fn index_json(arena: &AstArena, n: &AstNode) -> Option<Value> {
 }
 
 fn general_ref_json(arena: &AstArena, n: &AstNode) -> Option<Value> {
-    for (key, value) in hash_pairs(arena, n) {
-        if REF_KEYS.contains(&key.as_str()) {
+    for (key, value) in hash_iter(arena, n) {
+        if REF_KEYS.contains(&key) {
             return simple_ref(arena, &value, REF_ID_KEYS);
         }
     }
@@ -548,10 +545,10 @@ fn interval_json(arena: &AstArena, n: &AstNode) -> Option<Value> {
 // ---------------------------------------------------------------------
 
 fn literal_json(arena: &AstArena, n: &AstNode) -> Option<Value> {
-    for (key, value) in hash_pairs(arena, n) {
-        let v = match key.as_str() {
+    for (key, value) in hash_iter(arena, n) {
+        let v = match key {
             "integerLiteral" | "realLiteral" | "binaryLiteral" => {
-                literal_value_json(arena, &key, &value)
+                literal_value_json(arena, key, &value)
             }
             "logicalLiteral" => logical_literal_json(arena, &value),
             "stringLiteral" => string_literal_json(arena, &value),

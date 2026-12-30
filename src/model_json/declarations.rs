@@ -8,7 +8,7 @@ use serde_json::{Map, Value};
 
 use parsanol::portable::{AstArena, AstNode};
 
-use crate::walk::{array_items, as_list, hash_get, hash_pairs, nested_text};
+use crate::walk::{array_items, hash_get, hash_iter, list_items, nested_text};
 
 use super::data_types::{instantiable_type_json, parameter_type_json, underlying_type_json};
 use super::expressions::{expression_value, qualified_attribute_json, supertype_expression_json};
@@ -73,17 +73,21 @@ pub(crate) struct Declarations {
     pub(crate) order: Vec<Value>,
 }
 
-pub(crate) fn apply(map: &mut Map<String, Value>, decls: &Declarations) {
-    put_list(map, "types", decls.types.clone());
-    put_list(map, "entities", decls.entities.clone());
+/// Move the per-class buckets into the emitted node. Taking the
+/// already-built `Value` trees moves them instead of deep-cloning every
+/// declaration subtree (the former `&Declarations` form cloned the
+/// whole schema body once more).
+pub(crate) fn apply(map: &mut Map<String, Value>, decls: &mut Declarations) {
+    put_list(map, "types", std::mem::take(&mut decls.types));
+    put_list(map, "entities", std::mem::take(&mut decls.entities));
     put_list(
         map,
         "subtype_constraints",
-        decls.subtype_constraints.clone(),
+        std::mem::take(&mut decls.subtype_constraints),
     );
-    put_list(map, "functions", decls.functions.clone());
-    put_list(map, "rules", decls.rules.clone());
-    put_list(map, "procedures", decls.procedures.clone());
+    put_list(map, "functions", std::mem::take(&mut decls.functions));
+    put_list(map, "rules", std::mem::take(&mut decls.rules));
+    put_list(map, "procedures", std::mem::take(&mut decls.procedures));
 }
 
 /// schemaBody → interfaceSpecification / constantDecl /
@@ -92,7 +96,7 @@ pub(crate) fn schema_declarations(arena: &AstArena, body: &AstNode, decls: &mut 
     let Some(list) = hash_get(arena, body, "schemaBodyDeclaration") else {
         return;
     };
-    for wrapped in as_list(arena, &list) {
+    for wrapped in list_items(arena, &list) {
         let Some(outer) = hash_get(arena, &wrapped, "schemaBodyDeclaration") else {
             continue;
         };
@@ -104,8 +108,8 @@ pub(crate) fn schema_declarations(arena: &AstArena, body: &AstNode, decls: &mut 
 }
 
 fn dispatch_declaration(arena: &AstArena, declaration: &AstNode, decls: &mut Declarations) {
-    for (key, value) in hash_pairs(arena, declaration) {
-        let mut built = match key.as_str() {
+    for (key, value) in hash_iter(arena, declaration) {
+        let mut built = match key {
             "entityDecl" => Some(entity_json(arena, &value)),
             "typeDecl" => Some(type_decl_json(arena, &value)),
             "functionDecl" => Some(function_json(arena, &value)),
@@ -119,7 +123,7 @@ fn dispatch_declaration(arena: &AstArena, declaration: &AstNode, decls: &mut Dec
             if let Some(id) = v.get("id").and_then(Value::as_str) {
                 decls.order.push(Value::String(id.to_string()));
             }
-            match key.as_str() {
+            match key {
                 "entityDecl" => decls.entities.push(built.take().expect("built")),
                 "typeDecl" => decls.types.push(built.take().expect("built")),
                 "functionDecl" => decls.functions.push(built.take().expect("built")),
@@ -142,8 +146,7 @@ pub(crate) fn interfaces_json(arena: &AstArena, body: &AstNode) -> Vec<Value> {
     let Some(list) = hash_get(arena, body, "interfaceSpecification") else {
         return Vec::new();
     };
-    as_list(arena, &list)
-        .into_iter()
+    list_items(arena, &list)
         .filter_map(|wrapped| {
             let spec = hash_get(arena, &wrapped, "interfaceSpecification")?;
             let (kind, clause) = if let Some(rc) = hash_get(arena, &spec, "referenceClause") {
@@ -191,12 +194,11 @@ fn interface_items(
         return Vec::new();
     };
     children_of(arena, &list, item_key)
-        .into_iter()
         .map(|item| {
             let mut m = node(super::CLASS_INTERFACE_ITEM);
             let mut r = if kind == "REFERENCE" {
                 hash_get(arena, &item, "resourceRef").and_then(|rr| {
-                    let (k, v) = hash_pairs(arena, &rr).first().cloned()?;
+                    let (k, v) = hash_iter(arena, &rr).next()?;
                     let mut r = simple_ref(arena, &v, REF_ID_KEYS)?;
                     attach_offset(arena, &v, &mut r);
                     if k == "entityRef" || k == "typeRef" {
@@ -228,9 +230,9 @@ fn interface_items(
                 put(
                     &mut m,
                     "id",
-                    hash_pairs(arena, &rid)
-                        .first()
-                        .and_then(|(_, v)| nested_text(arena, v))
+                    hash_iter(arena, &rid)
+                        .next()
+                        .and_then(|(_, v)| nested_text(arena, &v))
                         .map(Value::String),
                 );
             }
@@ -257,7 +259,7 @@ pub(crate) fn constants_json(arena: &AstArena, body: &AstNode) -> Vec<Value> {
         out.extend(constant_body_json(arena, &decl));
     }
     if let Some(list) = hash_get(arena, body, "schemaBodyDeclaration") {
-        for wrapped in as_list(arena, &list) {
+        for wrapped in list_items(arena, &list) {
             let Some(outer) = hash_get(arena, &wrapped, "schemaBodyDeclaration") else {
                 continue;
             };
@@ -276,7 +278,6 @@ fn constant_body_json(arena: &AstArena, decl: &AstNode) -> Vec<Value> {
         return Vec::new();
     };
     children_of(arena, &list, "constantBody")
-        .into_iter()
         .filter_map(|body| {
             let mut m = node(CLASS_CONSTANT);
             m.insert(
@@ -333,7 +334,6 @@ fn local_variables_json(arena: &AstArena, decl: &AstNode) -> Vec<Value> {
         return Vec::new();
     };
     children_of(arena, &list, "localVariable")
-        .into_iter()
         .flat_map(|var| {
             let mut ids = Vec::new();
             for id in children_of(arena, &var, "listOf_variableId") {
@@ -409,7 +409,6 @@ fn head_parameters_json(arena: &AstArena, host: &AstNode, list_key: &str) -> Vec
         return Vec::new();
     };
     children_of(arena, &list, "formalParameter")
-        .into_iter()
         .flat_map(|param| {
             let param = unwrap_child(arena, &param, "procedureHeadParameter");
             let formal = unwrap_child(arena, &param, "formalParameter");
@@ -544,7 +543,6 @@ fn put_supersuper(arena: &AstArena, m: &mut Map<String, Value>, subsuper: &AstNo
                     } else if let Some(list) = hash_get(arena, &constraint, "listOf_entityRef") {
                         // A single ref collapses to the ref itself.
                         let refs: Vec<Value> = children_of(arena, &list, "entityRef")
-                            .into_iter()
                             .filter_map(|er| {
                                 let mut r = simple_ref(arena, &er, REF_ID_KEYS)?;
                                 attach_offset(arena, &er, &mut r);
@@ -568,11 +566,10 @@ fn put_supersuper(arena: &AstArena, m: &mut Map<String, Value>, subsuper: &AstNo
                 parsanol::portable::AstNode::Array { .. } => array_items(arena, &list)
                     .into_iter()
                     .filter_map(|el| hash_get(arena, &el, "entityRef"))
-                    .flat_map(|er| as_list(arena, &er))
+                    .flat_map(|er| list_items(arena, &er))
                     .filter_map(|er| simple_ref(arena, &er, REF_ID_KEYS))
                     .collect(),
                 _ => children_of(arena, &list, "entityRef")
-                    .into_iter()
                     .filter_map(|er| simple_ref(arena, &er, REF_ID_KEYS))
                     .collect(),
             },
@@ -600,9 +597,9 @@ fn explicit_attrs_json(arena: &AstArena, group: &AstNode) -> Vec<Value> {
     let optional = hash_get(arena, group, "tOPTIONAL").is_some();
 
     let mut out = Vec::new();
-    let decls = match hash_get(arena, group, "listOf_attributeDecl") {
-        Some(holder) => children_of(arena, &holder, "attributeDecl"),
-        None => children_of(arena, group, "attributeDecl"),
+    let decls: Vec<AstNode> = match hash_get(arena, group, "listOf_attributeDecl") {
+        Some(holder) => children_of(arena, &holder, "attributeDecl").collect(),
+        None => children_of(arena, group, "attributeDecl").collect(),
     };
     let declaration_group = next_declaration_group(decls.len());
     for decl in decls {
@@ -772,8 +769,7 @@ fn where_rules_json(arena: &AstArena, host: &AstNode) -> Vec<Value> {
     let Some(list) = list else {
         return Vec::new();
     };
-    as_list(arena, &list)
-        .into_iter()
+    list_items(arena, &list)
         .map(|raw| {
             // The Ruby dispatch attaches with the raw wrapper element —
             // with the depth-capped find_slice that can resolve to the
@@ -803,8 +799,7 @@ fn unique_rules_json(arena: &AstArena, host: &AstNode) -> Vec<Value> {
     let Some(list) = list else {
         return Vec::new();
     };
-    as_list(arena, &list)
-        .into_iter()
+    list_items(arena, &list)
         .filter_map(|raw| {
             let inner = unwrap_child(arena, &raw, "uniqueRule");
             let id = hash_get(arena, &inner, "ruleLabelId").and_then(|r| nested_text(arena, &r));
@@ -927,7 +922,6 @@ fn rule_json(arena: &AstArena, n: &AstNode) -> Value {
         let mut applies_to = Vec::new();
         if let Some(list) = hash_get(arena, head, "listOf_entityRef") {
             applies_to = children_of(arena, &list, "entityRef")
-                .into_iter()
                 .filter_map(|er| {
                     let mut r = simple_ref(arena, &er, REF_ID_KEYS)?;
                     attach_offset(arena, &er, &mut r);
@@ -986,7 +980,6 @@ fn subtype_constraint_decl_json(arena: &AstArena, n: &AstNode) -> Value {
                         })
                         .collect(),
                     _ => children_of(arena, &list, "entityRef")
-                        .into_iter()
                         .filter_map(|er| {
                             let mut r = simple_ref(arena, &er, REF_ID_KEYS)?;
                             attach_offset(arena, &er, &mut r);
@@ -1012,9 +1005,9 @@ fn subtype_constraint_decl_json(arena: &AstArena, n: &AstNode) -> Value {
 }
 
 fn fill_algorithm(arena: &AstArena, m: &mut Map<String, Value>, head: Option<AstNode>) {
-    let parsed = algorithm_head_json(arena, head);
-    apply(m, &parsed.decls);
-    put_list(m, "declaration_order", parsed.decls.order.clone());
+    let mut parsed = algorithm_head_json(arena, head);
+    apply(m, &mut parsed.decls);
+    put_list(m, "declaration_order", parsed.decls.order);
     put_list(m, "constants", parsed.constants);
     put_list(m, "variables", parsed.variables);
 }

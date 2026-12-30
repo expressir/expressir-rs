@@ -27,7 +27,7 @@ use serde_json::{Map, Value};
 use parsanol::portable::{AstArena, AstNode};
 
 use crate::extract::{rule_id_str, unquote};
-use crate::walk::{as_list, hash_get, hash_pairs, nested_text, text};
+use crate::walk::{hash_get, list_items, nested_text, single_item, text};
 
 pub(crate) const CLASS_EXP_FILE: &str = "Expressir::Model::ExpFile";
 pub(crate) const CLASS_SCHEMA: &str = "Expressir::Model::Declarations::Schema";
@@ -50,9 +50,10 @@ pub fn model_json(arena: &AstArena, root: &AstNode, path: &str) -> Result<Value,
     declarations::reset_declaration_group_counter();
     let mut schemas = Vec::new();
 
-    if let Some(syntax) = hash_get(arena, root, "syntax") {
-        if let Some(schema_decls) = hash_get(arena, &syntax, "schemaDecl") {
-            for wrapped in as_list(arena, &schema_decls) {
+    let syntax = hash_get(arena, root, "syntax");
+    if let Some(syntax) = &syntax {
+        if let Some(schema_decls) = hash_get(arena, syntax, "schemaDecl") {
+            for wrapped in list_items(arena, &schema_decls) {
                 if let Some(inner) = hash_get(arena, &wrapped, "schemaDecl") {
                     schemas.push(schema_json(arena, &inner, path)?);
                 }
@@ -67,8 +68,8 @@ pub fn model_json(arena: &AstArena, root: &AstNode, path: &str) -> Result<Value,
     root_map.insert("path".into(), Value::String(path.into()));
     root_map.insert("schemas".into(), Value::Array(schemas));
     let mut root_value = Value::Object(root_map);
-    if let Some(syntax) = hash_get(arena, root, "syntax") {
-        attach_offset(arena, &syntax, &mut root_value);
+    if let Some(syntax) = &syntax {
+        attach_offset(arena, syntax, &mut root_value);
     }
     Ok(root_value)
 }
@@ -105,10 +106,14 @@ fn schema_json(arena: &AstArena, decl: &AstNode, path: &str) -> Result<Value, Mo
         );
         let mut decls = declarations::Declarations::default();
         declarations::schema_declarations(arena, body, &mut decls);
-        declarations::apply(&mut map, &decls);
+        declarations::apply(&mut map, &mut decls);
         // The source-order ids (#711); function, procedure and rule
         // heads record theirs in `fill_algorithm`.
-        put_list(&mut map, "declaration_order", decls.order.clone());
+        put_list(
+            &mut map,
+            "declaration_order",
+            std::mem::take(&mut decls.order),
+        );
     }
 
     let mut v = Value::Object(map);
@@ -169,7 +174,11 @@ fn version_json(arena: &AstArena, v: &AstNode) -> Value {
 // ---------------------------------------------------------------------
 
 pub(crate) fn node(class: &str) -> Map<String, Value> {
-    let mut m = Map::new();
+    // Every emitted node carries `_class` plus its payload fields and
+    // the attach_offset metadata (source_offset/source_end_offset/
+    // source/source_length) — seed the IndexMap at that size so the
+    // per-node insert chain does not grow/rehash it.
+    let mut m = Map::with_capacity(8);
     m.insert("_class".into(), Value::String(class.into()));
     m
 }
@@ -197,20 +206,22 @@ pub(crate) fn put_list(map: &mut Map<String, Value>, key: &str, items: Vec<Value
 /// the value, repetitions become arrays), while anonymous repetitions
 /// (`rhs`, `stmt`, `declaration`, …) arrive as arrays of single-key
 /// wrapper hashes. Both are normalized here.
-pub(crate) fn children_of(arena: &AstArena, host: &AstNode, key: &str) -> Vec<AstNode> {
+pub(crate) fn children_of<'a>(
+    arena: &'a AstArena,
+    host: &AstNode,
+    key: &'a str,
+) -> impl Iterator<Item = AstNode> + 'a {
     let raw = match host {
-        AstNode::Array { .. } => as_list(arena, host),
+        AstNode::Array { .. } => list_items(arena, host),
         // Holder form: the repeated key sits inside alongside tokens.
         _ => match hash_get(arena, host, key) {
-            Some(v) => as_list(arena, &v),
+            Some(v) => list_items(arena, &v),
             // Collapsed form: a single occurrence merged into the host
             // itself (e.g. constantBody, single listOf entries).
-            None => vec![host.clone()],
+            None => single_item(arena, host),
         },
     };
-    raw.into_iter()
-        .map(|w| unwrap_child(arena, &w, key))
-        .collect()
+    raw.map(move |w| unwrap_child(arena, &w, key))
 }
 
 /// Unwrap a repetition element: {wrapper: inner} → inner; already-raw
@@ -225,7 +236,8 @@ pub(crate) fn unwrap_child(arena: &AstArena, w: &AstNode, wrapper: &str) -> AstN
 /// slice's end — the byte span the remark attacher's line ranges need.
 pub(crate) fn attach_offset(arena: &AstArena, subtree: &AstNode, value: &mut Value) {
     let Value::Object(map) = value else { return };
-    if let Some(offset) = crate::walk::first_slice_offset(arena, subtree, 0) {
+    let first = crate::walk::first_slice_offset(arena, subtree, 0);
+    if let Some(offset) = first {
         map.insert("source_offset".into(), Value::from(u64::from(offset)));
     }
     if let Some(end) = crate::walk::last_slice_end(arena, subtree, 0) {
@@ -237,7 +249,7 @@ pub(crate) fn attach_offset(arena: &AstArena, subtree: &AstNode, value: &mut Val
         // these fields the hydrated model leaves offset-0 roots
         // unpositioned and file-trailing remarks scatter.
         let input = arena.get_input();
-        let offset = crate::walk::first_slice_offset(arena, subtree, 0).unwrap_or(0);
+        let offset = first.unwrap_or(0);
         let (start, stop) = (offset as usize, end as usize);
         if stop <= input.len() && start <= stop {
             map.insert(
@@ -266,16 +278,33 @@ pub(crate) fn simple_ref(arena: &AstArena, host: &AstNode, id_keys: &[&str]) -> 
 /// extract_id_ref: text of the first present id key, else the first
 /// hash value's nested text (helpers.rb fallback).
 pub(crate) fn ref_id(arena: &AstArena, host: &AstNode, id_keys: &[&str]) -> Option<String> {
+    let AstNode::Hash { pool_index, length } = host else {
+        return None;
+    };
+    let start = *pool_index as usize;
+    let len = *length as usize;
+    // Single-pair hashes are the common case: the id-key search and
+    // the first-pair fallback both land on the only value.
+    if len == 1 {
+        let (_, value) = arena.hash_item_at(start, 0);
+        return nested_text(arena, &value);
+    }
     for key in id_keys {
-        if let Some(v) = hash_get(arena, host, key) {
-            if let Some(t) = nested_text(arena, &v) {
-                return Some(t);
+        for i in 0..len {
+            let (k, v) = arena.hash_item_at(start, i);
+            if k == *key {
+                if let Some(t) = nested_text(arena, &v) {
+                    return Some(t);
+                }
+                break;
             }
         }
     }
-    hash_pairs(arena, host)
-        .first()
-        .and_then(|(_, v)| nested_text(arena, v))
+    if len == 0 {
+        return None;
+    }
+    let (_, first) = arena.hash_item_at(start, 0);
+    nested_text(arena, &first)
 }
 
 /// The id keys every `*Ref` node is searched for, in helpers.rb order.

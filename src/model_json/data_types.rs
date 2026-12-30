@@ -6,7 +6,7 @@ use serde_json::Value;
 
 use parsanol::portable::{AstArena, AstNode};
 
-use crate::walk::{hash_get, hash_pairs, nested_text};
+use crate::walk::{hash_get, hash_iter, nested_text};
 
 use super::expressions::expression_value;
 use super::{attach_offset, children_of, node, obj, put, simple_ref, REF_ID_KEYS};
@@ -60,8 +60,8 @@ pub(crate) fn underlying_type_json(arena: &AstArena, n: &AstNode) -> Option<Valu
 }
 
 fn concrete_type_json(arena: &AstArena, n: &AstNode) -> Option<Value> {
-    for (key, value) in hash_pairs(arena, n) {
-        let v = (match key.as_str() {
+    for (key, value) in hash_iter(arena, n) {
+        let v = (match key {
             "aggregateType" => Some(aggregate_type_json(
                 arena,
                 &value,

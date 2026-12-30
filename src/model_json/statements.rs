@@ -4,7 +4,7 @@ use serde_json::Value;
 
 use parsanol::portable::{AstArena, AstNode};
 
-use crate::walk::{hash_get, hash_pairs, nested_text};
+use crate::walk::{hash_get, hash_iter, nested_text};
 
 use super::expressions::{actual_parameters_json, apply_qualifiers, build, expression_value};
 use super::{
@@ -27,8 +27,8 @@ const CLASS_SKIP: &str = "Expressir::Model::Statements::Skip";
 
 /// stmt dispatch over the first present statement alternative.
 pub(crate) fn stmt_json(arena: &AstArena, n: &AstNode) -> Option<Value> {
-    for (key, value) in hash_pairs(arena, n) {
-        let v: Option<Value> = (match key.as_str() {
+    for (key, value) in hash_iter(arena, n) {
+        let v: Option<Value> = (match key {
             "assignmentStmt" => assignment_json(arena, &value),
             "aliasStmt" => alias_json(arena, &value),
             "ifStmt" => if_json(arena, &value),
@@ -59,14 +59,13 @@ pub(crate) fn stmts_json(arena: &AstArena, host: &AstNode, key: &str) -> Vec<Val
         return Vec::new();
     };
     children_of(arena, &stmts, "stmt")
-        .into_iter()
         .filter_map(|inner| stmt_json(arena, &inner))
         .collect()
 }
 
 fn general_ref_json(arena: &AstArena, n: &AstNode) -> Option<Value> {
-    for (key, value) in hash_pairs(arena, n) {
-        if REF_KEYS.contains(&key.as_str()) {
+    for (key, value) in hash_iter(arena, n) {
+        if REF_KEYS.contains(&key) {
             return simple_ref(arena, &value, REF_ID_KEYS);
         }
     }
@@ -160,7 +159,6 @@ fn case_actions_json(arena: &AstArena, n: &AstNode) -> Vec<Value> {
         return Vec::new();
     };
     children_of(arena, &actions, "caseAction")
-        .into_iter()
         .filter_map(|action| {
             let mut m = node(CLASS_CASE_ACTION);
             let mut labels = Vec::new();

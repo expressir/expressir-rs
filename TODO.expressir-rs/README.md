@@ -79,6 +79,54 @@ is parse ~49–55% > normalize ~32–40% > extract ~12–16% >
 binary gave the same ordering (full CPU 4.43–5.73 s across the three
 runs; host contention moves absolute CPU times ~±20%).
 
+SRL stage split — after the model_json attack (expressir#984, 2026-12-30,
+same 136-file corpus / `examples/corpus_bench` / process CPU,
+parsanol 1.8.34, arm order rotated, 3 measured rounds at load avg
+~110–135):
+
+| stage | before (#983) | after (#984) |
+|---|---|---|
+| parse (VM, `parse_with_vm`) | 2.80 s | 2.66–2.85 s (unchanged) |
+| normalize (`to_parslet_compatible`) | 1.82 s | ~1.01–1.10 s (`parse_normalize` − `raw_vm`) |
+| extract (`model_json`) | 0.92 s | ~0.12–0.14 s (`model_json` − `parse_normalize`) |
+| `serde_json::to_string` | 0.18 s | noise floor (≤0.06 s) |
+| **full pipeline** | **5.73 s** | **3.73–4.00 s (best 3.73 s, ~1.5×)** |
+
+Cumulative arm CPU across the three measured rounds (raw_vm /
+parse_normalize / model_json / model_json_string):
+2.80/3.82/3.94/4.00; 2.66/3.76/3.90/3.73; 2.85/3.86/3.98/3.97.
+The non-parse stages dropped from 2.93 s to ~1.0–1.15 s (~2.5×);
+normalize is still ~27% and extract ~3–4% of the full pipeline, so
+**raw parse (VM) is now the unambiguous top stage (~70%)**.
+
+What changed (expressir-rs):
+
+- `src/normalize.rs`: an allocation-lean drop-in for parsanol 1.8.34's
+  `to_parslet_compatible` (same shapes/outputs/arena write order), built
+  over the arena's borrowed accessors (`hash_item`/`hash_item_at`,
+  `array_item_at`/`array_iter_at`) instead of the owned getters that
+  cloned a `Vec`/`String` per visit, and without per-token temporary
+  strings or per-sequence `HashMap`s. Gated by the unit test
+  `normalize::tests::matches_upstream_on_every_fixture` (content-
+  equal to the upstream function on every fixture).
+- `src/walk.rs`: `hash_get`/`hash_iter`/`array_items`/`ListIter` read
+  the arena borrowed (no `get_hash_items`/`get_array` clones); the
+  model_json extractors consume the iterators directly.
+- `src/model_json.rs` + `model_json/*`: threaded the borrowed helpers
+  and iterators through extraction.
+- `examples/vm_model_parity.rs`: the tree diff now also compares
+  `InputRef` offsets (not just slice text), so the parity gate catches
+  offset drift the wire's `source_offset` depends on.
+
+Rejected / still gated: the TODO 12 direct-arena walker (skip
+`to_parslet_compatible` entirely) stays gated — the allocation-lean
+port already recovered ~45% of normalize (1.82 s → ~1.05 s) with
+line-for-line upstream semantics, while a direct-arena walker must
+re-implement the per-callsite normalize merge semantics; with normalize
+now ~27% of the pipeline the remaining upside is smaller than the
+semantic surface it adds. Next lever is the parse stage itself
+(parsanol VM).
+
 Against the pre-VM split (parsanol 1.8.31, walker, parsanol-rs#1134:
 raw parse 14.39 s 49.6%, + model_json 23.23 s +8.84 s 30.5%,
 + to_string 28.99 s +5.76 s 19.9%):

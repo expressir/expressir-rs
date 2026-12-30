@@ -26,6 +26,7 @@ pub mod interop;
 pub mod lsp;
 pub mod model;
 pub mod model_json;
+mod normalize;
 pub mod p21_typing;
 pub mod p21_validator;
 pub mod p28;
@@ -45,7 +46,7 @@ pub use model_json::model_json;
 
 use std::sync::OnceLock;
 
-use parsanol::portable::to_parslet_compatible;
+use crate::normalize::to_parslet_compatible;
 #[cfg(not(target_arch = "wasm32"))]
 use parsanol::portable::{compile_bytecode, parse_with_vm, Program};
 use parsanol::portable::{AstArena, Grammar, PortableParser, StackDispatch};

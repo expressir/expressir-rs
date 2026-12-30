@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Other
 
+- Satisfy clippy needless_range_loop by @[object]
+- Allocation-lean normalize round 2 and direct VM drive ([#1009](https://github.com/expressir/expressir-rs/pull/1009)) by @[object]
+
+### Other
+
 - Allocation-lean normalize and borrowed-arena extraction ([#984](https://github.com/expressir/expressir-rs/pull/984)) by @[object]
 - Re-baseline the SRL stage split post-VM (expressir#983) by @[object]
 - Use REST for PR lookups and body updates by @[object]

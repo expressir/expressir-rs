@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Other
 
+- Release v2.5.30 by @[object]
+- Satisfy clippy needless_range_loop by @[object]
+- Allocation-lean normalize round 2 and direct VM drive ([#1009](https://github.com/expressir/expressir-rs/pull/1009)) by @[object]
+
+### Other
+
 - Satisfy clippy needless_range_loop by @[object]
 - Allocation-lean normalize round 2 and direct VM drive ([#1009](https://github.com/expressir/expressir-rs/pull/1009)) by @[object]
 

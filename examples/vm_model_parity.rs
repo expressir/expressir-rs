@@ -28,9 +28,11 @@ fn deep_equal(a: &AstArena, x: &AstNode, b: &AstArena, y: &AstNode) -> bool {
                 length: ql,
             },
         ) => {
-            pl == ql
-                && a.get_input()[*po as usize..(*po + *pl) as usize]
-                    == b.get_input()[*qo as usize..(*qo + *ql) as usize]
+            // Both trees are built over the same source string, so an
+            // input ref must carry the exact offset as well as length:
+            // offsets feed first_slice_offset/last_slice_end and the
+            // wire's source/source_offset stamps.
+            po == qo && pl == ql
         }
         (
             AstNode::Array {

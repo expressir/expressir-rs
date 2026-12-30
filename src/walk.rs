@@ -4,46 +4,150 @@
 //! (camelCase rule name → child value) and repetitions as arrays. These
 //! helpers mirror the shapes the EXPRESS grammar produces without
 //! forcing the extractor to pattern-match on `AstNode` variants.
+//!
+//! Every helper reads the arena through its borrowed accessors
+//! (`hash_item`/`hash_item_at`, `array_item_at`/`array_iter_at`): the
+//! owned counterparts (`get_hash_items`, `get_array`) allocate a `Vec`
+//! and copy every key `String` per call, which dominated `model_json`
+//! extraction (the walk issues many lookups per emitted node).
 
 use parsanol::portable::{AstArena, AstNode};
 
-/// Value stored under `key` in a hash node.
+/// Value stored under `key` in a hash node. Allocation-free: keys are
+/// compared as borrowed `&str` and only the matched value is resolved.
 pub fn hash_get(arena: &AstArena, node: &AstNode, key: &str) -> Option<AstNode> {
     match node {
-        AstNode::Hash { pool_index, length } => arena
-            .get_hash_items(*pool_index as usize, *length as usize)
-            .into_iter()
-            .find(|(k, _)| k == key)
-            .map(|(_, v)| v),
+        AstNode::Hash { pool_index, length } => {
+            let start = *pool_index as usize;
+            for i in 0..*length as usize {
+                if arena.hash_item(start, i).0 == key {
+                    return Some(arena.hash_item_at(start, i).1);
+                }
+            }
+            None
+        }
         _ => None,
     }
 }
 
+/// Number of pairs in a hash node (0 for anything else).
+pub fn hash_len(node: &AstNode) -> usize {
+    match node {
+        AstNode::Hash { length, .. } => *length as usize,
+        _ => 0,
+    }
+}
+
+/// Iterate a hash node's `(key, value)` pairs in insertion order.
+/// Keys borrow the arena's interned pool; values are resolved. Yields
+/// nothing for non-hash nodes.
+pub fn hash_iter<'a>(
+    arena: &'a AstArena,
+    node: &AstNode,
+) -> impl Iterator<Item = (&'a str, AstNode)> + 'a {
+    let (start, len) = match node {
+        AstNode::Hash { pool_index, length } => (*pool_index as usize, *length as usize),
+        _ => (0, 0),
+    };
+    (0..len).map(move |i| arena.hash_item_at(start, i))
+}
+
 /// Keys present in a hash node.
 pub fn hash_keys(arena: &AstArena, node: &AstNode) -> Vec<String> {
-    hash_pairs(arena, node)
-        .into_iter()
-        .map(|(k, _)| k)
-        .collect()
+    hash_iter(arena, node).map(|(k, _)| k.to_string()).collect()
 }
 
 /// All key-value pairs of a hash node, in insertion order.
 pub fn hash_pairs(arena: &AstArena, node: &AstNode) -> Vec<(String, AstNode)> {
-    match node {
-        AstNode::Hash { pool_index, length } => {
-            arena.get_hash_items(*pool_index as usize, *length as usize)
-        }
-        _ => Vec::new(),
-    }
+    hash_iter(arena, node)
+        .map(|(k, v)| (k.to_string(), v))
+        .collect()
 }
 
 /// Elements of an array node (empty for anything else).
 pub fn array_items(arena: &AstArena, node: &AstNode) -> Vec<AstNode> {
     match node {
-        AstNode::Array { pool_index, length } => {
-            arena.get_array(*pool_index as usize, *length as usize)
-        }
+        AstNode::Array { pool_index, length } => arena
+            .array_iter_at(*pool_index as usize, *length as usize)
+            .collect(),
         _ => Vec::new(),
+    }
+}
+
+/// Iterator over [`as_list`]'s elements without the intermediate `Vec`.
+///
+/// Arrays yield their elements (resolved), `Nil` yields nothing, and a
+/// present non-array node yields itself — the grammar's maybe/one-or-more
+/// wrapping collapses single occurrences.
+pub struct ListIter<'a> {
+    arena: &'a AstArena,
+    start: usize,
+    next: usize,
+    end: usize,
+    single: Option<AstNode>,
+}
+
+impl Iterator for ListIter<'_> {
+    type Item = AstNode;
+
+    #[inline]
+    fn next(&mut self) -> Option<AstNode> {
+        if let Some(single) = self.single.take() {
+            return Some(single);
+        }
+        if self.next < self.end {
+            let item = self.arena.array_item_at(self.start, self.next);
+            self.next += 1;
+            Some(item)
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let remaining = (self.end - self.next) + usize::from(self.single.is_some());
+        (remaining, Some(remaining))
+    }
+}
+
+impl ExactSizeIterator for ListIter<'_> {}
+
+/// Treat a node as a list, lazily (the iterator form of [`as_list`]).
+pub fn list_items<'a>(arena: &'a AstArena, node: &AstNode) -> ListIter<'a> {
+    match node {
+        AstNode::Array { pool_index, length } => ListIter {
+            arena,
+            start: *pool_index as usize,
+            next: 0,
+            end: *length as usize,
+            single: None,
+        },
+        AstNode::Nil => ListIter {
+            arena,
+            start: 0,
+            next: 0,
+            end: 0,
+            single: None,
+        },
+        other => ListIter {
+            arena,
+            start: 0,
+            next: 0,
+            end: 0,
+            single: Some(other.clone()),
+        },
+    }
+}
+
+/// A one-element list iterator over `node`.
+pub fn single_item<'a>(arena: &'a AstArena, node: &AstNode) -> ListIter<'a> {
+    ListIter {
+        arena,
+        start: 0,
+        next: 0,
+        end: 0,
+        single: Some(node.clone()),
     }
 }
 
@@ -51,11 +155,7 @@ pub fn array_items(arena: &AstArena, node: &AstNode) -> Vec<AstNode> {
 /// non-array node yields itself (the grammar's maybe/one-or-more
 /// wrapping collapses single occurrences); nil yields nothing.
 pub fn as_list(arena: &AstArena, node: &AstNode) -> Vec<AstNode> {
-    match node {
-        AstNode::Array { .. } => array_items(arena, node),
-        AstNode::Nil => Vec::new(),
-        other => vec![other.clone()],
-    }
+    list_items(arena, node).collect()
 }
 
 /// Resolve a node to its source text: input refs slice the original
@@ -84,13 +184,9 @@ pub fn nested_text(arena: &AstArena, node: &AstNode) -> Option<String> {
             if let Some(s) = hash_get(arena, node, "str").and_then(|s| text(arena, &s)) {
                 return Some(s);
             }
-            hash_pairs(arena, node)
-                .into_iter()
-                .find_map(|(_, v)| nested_text(arena, &v))
+            hash_iter(arena, node).find_map(|(_, v)| nested_text(arena, &v))
         }
-        AstNode::Array { .. } => as_list(arena, node)
-            .into_iter()
-            .find_map(|v| nested_text(arena, &v)),
+        AstNode::Array { .. } => list_items(arena, node).find_map(|v| nested_text(arena, &v)),
         _ => text(arena, node),
     }
 }
@@ -104,11 +200,13 @@ pub fn first_slice_offset(arena: &AstArena, node: &AstNode, depth: usize) -> Opt
     }
     match node {
         AstNode::InputRef { offset, .. } => Some(*offset),
-        AstNode::Hash { .. } => {
+        AstNode::Hash { pool_index, length } => {
             if let Some(AstNode::InputRef { offset, .. }) = hash_get(arena, node, "str").as_ref() {
                 return Some(*offset);
             }
-            for (key, value) in hash_pairs(arena, node) {
+            let start = *pool_index as usize;
+            for i in 0..*length as usize {
+                let (key, value) = arena.hash_item_at(start, i);
                 if key == "spaces" {
                     continue;
                 }
@@ -121,9 +219,9 @@ pub fn first_slice_offset(arena: &AstArena, node: &AstNode, depth: usize) -> Opt
             }
             None
         }
-        AstNode::Array { .. } => as_list(arena, node)
-            .into_iter()
-            .find_map(|v| first_slice_offset(arena, &v, depth + 1)),
+        AstNode::Array { .. } => {
+            list_items(arena, node).find_map(|v| first_slice_offset(arena, &v, depth + 1))
+        }
         _ => None,
     }
 }
@@ -137,13 +235,14 @@ pub fn self_and_descendant_hashes(
 ) {
     match node {
         AstNode::Hash { pool_index, length } => {
-            for (key, value) in arena.get_hash_items(*pool_index as usize, *length as usize) {
-                out.push((key, value.clone()));
+            for i in 0..*length as usize {
+                let (key, value) = arena.hash_item_at(*pool_index as usize, i);
+                out.push((key.to_string(), value.clone()));
                 self_and_descendant_hashes(arena, &value, out);
             }
         }
         AstNode::Array { .. } => {
-            for item in array_items(arena, node) {
+            for item in list_items(arena, node) {
                 self_and_descendant_hashes(arena, &item, out);
             }
         }
@@ -161,9 +260,11 @@ pub fn last_slice_end(arena: &AstArena, node: &AstNode, depth: usize) -> Option<
     }
     match node {
         AstNode::InputRef { offset, length } => Some(offset + length),
-        AstNode::Hash { .. } => {
+        AstNode::Hash { pool_index, length } => {
             let mut end = None;
-            for (key, value) in hash_pairs(arena, node) {
+            let start = *pool_index as usize;
+            for i in 0..*length as usize {
+                let (key, value) = arena.hash_item_at(start, i);
                 if key == "spaces" {
                     continue;
                 }
@@ -177,7 +278,7 @@ pub fn last_slice_end(arena: &AstArena, node: &AstNode, depth: usize) -> Option<
         }
         AstNode::Array { .. } => {
             let mut end = None;
-            for v in as_list(arena, node) {
+            for v in list_items(arena, node) {
                 if let Some(found) = last_slice_end(arena, &v, depth + 1) {
                     end = Some(found);
                 }

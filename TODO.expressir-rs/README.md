@@ -142,6 +142,126 @@ raw parse 14.39 s 49.6%, + model_json 23.23 s +8.84 s 30.5%,
   the +8.84 s model_json delta) was load drift between sequentially
   timed wall-clock arm passes on a loaded box, not stage cost.
 
+SRL stage split — after the parse-stage attack (expressir#1009,
+2026-12-30, same 136-file corpus / `examples/corpus_bench` / process
+CPU, parsanol 1.8.34, VM-first, arm order rotated, best-of-3,
+interleaved baseline-vs-new pairs at load avg 30–60). Arm 1 now drives
+`BytecodeVM::run` directly — the same call `ParsedTree::parse_vm`
+makes; `parse_with_vm` only differed by materializing the
+furthest-failure diagnostics it discards:
+
+| stage | before (#984 binary) | after (#1009) |
+|---|---|---|
+| raw parse (VM, `parse_vm`) | 2.27–2.50 s | 2.31–2.52 s (unchanged) |
+| normalize (`to_parslet_compatible`) | 0.67–0.77 s (median 0.76) | 0.52–0.67 s (median 0.59) |
+| extract (`model_json`, unchanged code) | ~0.20–0.26 s | ~0.15–0.19 s (noise) |
+| `serde_json::to_string` | ≤0.04 s | ≤0.04 s |
+| **full pipeline** | **3.23–3.50 s (median 3.32)** | **3.12–3.37 s (median 3.24)** |
+
+Six interleaved baseline/new runs (best-of-3 CPU, cumulative arms
+raw_vm / parse_normalize / model_json / model_json_string):
+2.32/3.08/3.29/3.28, 2.27/2.94/3.31/3.23, 2.50/3.26/3.51/3.48,
+2.47/3.24/3.50/3.50, 2.35/3.08/3.30/3.28, 2.43/3.19/3.38/3.36
+(before) vs 2.39/2.99/3.06/3.37, 2.31/2.92/3.01/3.12,
+2.52/3.06/3.23/3.28, 2.48/3.07/3.26/3.28, 2.39/3.07/3.09/3.19,
+2.47/2.98/3.14/3.18 (after) — host load 25–63, CPU-time jitter across
+runs is ±5–10%, so every pairwise comparison is reported rather than
+a single number. Pairwise (after − before): normalize −0.06 to
+−0.24 s (median −0.18 s); full pipeline −0.09 to −0.22 s on five of
+the six pairs (median −0.15 s; the sixth read +0.09 s — the noisy
+after-run whose `model_json_string` arm overtook its `model_json`
+arm). The sub-stage probe (`examples/parse_stage_probe`, same corpus,
+interleaved pairs, steadier because phases rotate per file) agrees on
+the size of the win: normalize 0.72–0.76 s → 0.49–0.52 s and
+`ParsedTree::parse` 3.09–3.20 s → 2.84–3.03 s in the interleaved
+pairs (`vm_direct` unchanged). Net: normalize ~25–30% faster, full
+parse→wire pipeline ~4–6% faster (0.15–0.2 s CPU on SRL).
+
+What changed (expressir-rs):
+
+- `src/normalize.rs` (second allocation-lean pass over #984):
+  - array nodes transform their items on one reusable scratch stack
+    (`Transform`) instead of collecting a fresh `Vec<AstNode>` per
+    node;
+  - `StackText::as_str` returns the copied key bytes through
+    `from_utf8_unchecked` (bytes copied from a `&str`; SAFETY
+    comment) instead of re-validating per call;
+  - `has_repeated_key` checks ≤16 keys on a stack array (no `Vec` +
+    sort);
+  - `flatten_repetition` fast-paths item lists with no nested array
+    (no clone-to-`Vec`);
+  - `transform_single_key_hash` reads the raw tag once (`array_tag`)
+    and short-circuits the repetition test (tagged/empty settle the
+    common cases before the raw-value and transformed-value scans).
+  Gated by `normalize::tests::matches_upstream_on_every_fixture`.
+- `src/lib.rs`: `ParsedTree::parse_vm` drives `BytecodeVM::new(..,
+  VMConfig::default()).run()` directly instead of `parse_with_vm`,
+  which returns `parse_with_vm_diag(..).0` but still materializes the
+  furthest-failure labels a full match never reads (`diag_delta`
+  measured at ≤0.02 s on the corpus — at the noise floor; kept
+  because it is strictly less work and removes the trap).
+- `examples/corpus_bench.rs`: arm 1 drives `BytecodeVM::run`
+  (identical to `ParsedTree::parse_vm`).
+- `examples/parse_stage_probe.rs`: added — sub-stage CPU split,
+  `--stats` (arena pool occupancy per input byte) and `--arena-ab`
+  (arena sizing A/B).
+
+Where the parse wall is (`sample` of examples/parse_loop on the 637 KB
+mathematical_functions_schema, final binary, ~16.7k parse samples; the
+loop's own stderr writes excluded): VM 88%, normalize 12%, arena
+setup <0.5%. Inside the VM, as shares of the parse samples:
+`execute_instruction` 29%, `run` loop 27%, `backtrack` 13%,
+`exec_dfa_run` 8%, `store_tagged_array_indexed` 4%, memo `HashMap`
+lookup 1–2%, `track_failure_with_context` ≤1%. Arena setup
+(`AstArena::for_input` + `set_input(source.to_string())`) is
+0.009–0.011 s CPU over the whole corpus (0.4% of raw parse).
+
+Upstream findings for parsanol-rs (not edited here; the VM is the
+remaining wall — raw parse is ~76% of the full pipeline and >99%
+VM-internal):
+
+- `AstArena::for_input(len)` seeds `array_pool` at 2 entries/byte; the
+  raw EXPRESS VM tree needs 4.88/byte on average and 6.79/byte max
+  (`parse_stage_probe --stats`: 44.6M array slots / 9.13 MB, 2.19M
+  hash slots), so every SRL file grows 1–2 times (realloc + copy, 2×
+  live capacity: 5.1M entries / 82 MB for 4.32M live on the largest
+  file). `--arena-ab`: `with_capacity(2·len)` / `(3·len)` (4/6
+  entries/byte) gives 2.486/2.481 s vs 2.506 s for `for_input` (~1%,
+  marginal) — a reserve/sizing-hint API (or a per-grammar hint) would
+  take it. `string_pool`/`string_hash` are seeded at input_len/16
+  (0.0625/byte) while the raw tree uses 0.002/byte (317 strings for
+  637 KB): harmless memory, same over-allocation.
+- `AstArena::set_input(String)` clones the source per parse; a
+  borrowed/`Arc<str>` input would drop the copy (0.011 s incl.
+  `for_input` across the corpus; matters more for SMRL RSS).
+- `parse_with_vm` = `parse_with_vm_diag(..).0` and so materializes
+  furthest-failure diagnostics for callers that only read the
+  `Result`; a result-only entry point / opt-out would avoid the trap
+  (≤1% here).
+- No non-allocating key-index accessor: `hash_item`/`hash_item_at`
+  return `(&str, ..)`, `get_hash_pairs_indexed` allocates a
+  `Vec<(u32, AstNode)>`. Normalize's single-key rewrap therefore
+  re-interns the key text (`store_hash` → ahash + SipHash `HashMap`
+  lookup) on every wrapped node (~12% of normalize). A
+  `hash_key_index_at(pool_index, index) -> u32` would let
+  `store_hash_indexed_key` serve it.
+- `AstArena::store_hash` inserts a newly-seen key into
+  `string_pool`/`string_data` but not `string_hash` (unlike
+  `intern_key`/`intern_string_index`), so a key first introduced
+  through `store_hash` is appended again on every later `store_hash`
+  call. The VM interns grammar names via `intern_string_index`, so
+  this path does not hit it; still a latent upstream trap.
+- parsanol 1.8.36 is published (pin here is `=1.8.34`) and includes
+  the rs#1134 canonical-empty-tagged-array change (empty tagged
+  arrays stored once instead of a fresh dead slot pair at every
+  zero-match repetition) plus an LR capture-loop fix; adopting it is
+  the next parse lever and is an upstream-version decision.
+
+Remaining expressir-side levers stay gated/deferred: the TODO 12
+direct-arena walker (skip normalize, now ~17% of the pipeline) and
+fusing extract into normalize — both re-implement normalize's merge
+semantics per callsite, which is why they stayed closed after #984.
+
 SRL stage split (135 files / 9.2MB, best-of-3, 2026-09-21, parsanol
 0.8.3 — superseded by the post-VM split above): raw parse 18.8–26s
 (box-noisy), normalize 2.03s, emit Value 0.3s, serde 0.03s. **Parse

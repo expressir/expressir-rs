@@ -4,7 +4,7 @@
 //!
 //! The production parse entry (`ParsedTree::parse`) runs the parsanol
 //! bytecode VM first (expressir-rs#264, parsanol-rs#1134). The
-//! raw-parse arm therefore drives `parse_with_vm` directly with the
+//! raw-parse arm therefore drives `BytecodeVM::run` directly with the
 //! same arena setup and full-match contract as `ParsedTree::parse_vm`,
 //! then the cumulative arms follow the pipeline
 //! `ParsedTree::parse` (VM parse + normalize) → `to_model_json`
@@ -25,7 +25,8 @@
 use std::time::Instant;
 
 use expressir::ParsedTree;
-use parsanol::portable::{compile_bytecode, parse_with_vm, AstArena, Program};
+use parsanol::portable::bytecode::{BytecodeVM, VMConfig};
+use parsanol::portable::{compile_bytecode, AstArena, Program};
 
 const RUNS: usize = 3;
 
@@ -109,14 +110,16 @@ fn run_arm(arm: Arm, program: &Program, sources: &[String]) -> (f64, f64, usize)
     let mut vm_ok = 0usize;
     for source in sources {
         match arm {
-            // Raw parse only (VM): `parse_with_vm` on a fresh arena,
-            // accepting only a full match (the contract
-            // `ParsedTree::parse_vm` enforces before returning the
-            // tree). No normalize.
+            // Raw parse only (VM): the bytecode VM on a fresh arena
+            // with the same arena setup and full-match contract as
+            // `ParsedTree::parse_vm` (which drives `BytecodeVM::run`
+            // directly, skipping `parse_with_vm`'s unused
+            // furthest-failure diagnostics). No normalize.
             Arm::RawVm => {
                 let mut arena = AstArena::for_input(source.len());
                 arena.set_input(source.to_string());
-                if let Ok(result) = parse_with_vm(program, source, &mut arena) {
+                let mut vm = BytecodeVM::new(program, source, &mut arena, VMConfig::default());
+                if let Ok(result) = vm.run() {
                     if result.end_pos == source.len() {
                         std::hint::black_box(&result.value);
                         vm_ok += 1;

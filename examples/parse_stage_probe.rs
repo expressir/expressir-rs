@@ -71,9 +71,9 @@ fn main() {
             assert_eq!(r.end_pos, source.len());
             let (a, h, s, d) = arena.pool_stats();
             let stats = [a, h, s, d];
-            for i in 0..4 {
-                sums[i] += stats[i];
-                max_ratio[i] = max_ratio[i].max(stats[i] as f64 / source.len() as f64);
+            for ((sum, max), &stat) in sums.iter_mut().zip(max_ratio.iter_mut()).zip(stats.iter()) {
+                *sum += stat;
+                *max = (*max).max(stat as f64 / source.len() as f64);
             }
             total_bytes += source.len();
             if source.len() > 400_000 {
@@ -112,7 +112,7 @@ fn main() {
             let mut tot = [0.0f64; 4];
             for source in &sources {
                 let len = source.len();
-                for k in 0..4 {
+                for (k, slot) in tot.iter_mut().enumerate() {
                     let c0 = cpu_seconds();
                     let mut arena = match k {
                         0 => AstArena::for_input(len),
@@ -126,11 +126,11 @@ fn main() {
                     let r = vm.run().expect("vm");
                     assert_eq!(r.end_pos, len);
                     std::hint::black_box(&r.value);
-                    tot[k] += cpu_seconds() - c0;
+                    *slot += cpu_seconds() - c0;
                 }
             }
-            for k in 0..4 {
-                best[k] = best[k].min(tot[k]);
+            for (b, t) in best.iter_mut().zip(tot) {
+                *b = b.min(t);
             }
             println!("round {round}: {:?}", tot);
         }

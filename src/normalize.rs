@@ -28,7 +28,7 @@ use parsanol::portable::{AstArena, AstNode};
 /// identical to `parsanol::portable::to_parslet_compatible(node, arena,
 /// input)`.
 pub(crate) fn to_parslet_compatible(node: &AstNode, arena: &mut AstArena, input: &str) -> AstNode {
-    transform(node, arena, input, false)
+    Transform::new(arena, input).transform(node, false)
 }
 
 /// Whether a shape tag is one of the two special repetition wrappers.
@@ -75,17 +75,18 @@ fn tag_kind(node: &AstNode, arena: &AstArena) -> Option<Tag> {
     })
 }
 
-/// Array node whose first element carries `tag` (tag probes never
-/// allocate).
-fn is_tagged_with(node: &AstNode, tag: &str, arena: &AstArena) -> bool {
+/// Tag kind of an array node's first item (`:maybe`, `:repetition`, or
+/// another `:`-prefixed tag). `None` for non-arrays, empty arrays, and
+/// arrays whose first item is not a tag string.
+fn array_tag(node: &AstNode, arena: &AstArena) -> Option<Tag> {
     let AstNode::Array { pool_index, length } = node else {
-        return false;
+        return None;
     };
     if *length == 0 {
-        return false;
+        return None;
     }
     let first = arena.array_item_at(*pool_index as usize, 0);
-    node_text(&first, arena).is_some_and(|s| s.starts_with(':') && s == tag)
+    tag_kind(&first, arena)
 }
 
 /// Empty string node (zero-length input ref or empty interned string).
@@ -128,7 +129,7 @@ fn array_all_hash_with_key(node: &AstNode, key: &str, arena: &AstArena) -> bool 
 /// tagged empty array) flattens to nil, never "" — the named-maybe arm
 /// of CanFlatten#flatten.
 fn raw_value_is_absent_maybe(value: &AstNode, arena: &AstArena) -> bool {
-    if !is_tagged_with(value, ":maybe", arena) {
+    if !matches!(array_tag(value, arena), Some(Tag::Maybe)) {
         return false;
     }
     let AstNode::Array { pool_index, length } = value else {
@@ -145,6 +146,15 @@ fn raw_value_is_absent_maybe(value: &AstNode, arena: &AstArena) -> bool {
 /// arrays, keep only hash items when any is present, else join the
 /// string items.
 fn flatten_repetition(items: &[AstNode], arena: &mut AstArena, input: &str) -> AstNode {
+    // Fast path: a repetition whose items carry no nested array has
+    // nothing to splice — normalize the slice in place instead of
+    // cloning it into a scratch `Vec`.
+    if !items
+        .iter()
+        .any(|item| matches!(item, AstNode::Array { .. }))
+    {
+        return flatten_repetition_flat(items, arena, input);
+    }
     let mut flat: Vec<AstNode> = Vec::with_capacity(items.len());
     for item in items {
         match item {
@@ -154,6 +164,12 @@ fn flatten_repetition(items: &[AstNode], arena: &mut AstArena, input: &str) -> A
             other => flat.push(other.clone()),
         }
     }
+    flatten_repetition_flat(&flat, arena, input)
+}
+
+/// [`flatten_repetition`] over an already-flat item list (no nested
+/// arrays left to splice).
+fn flatten_repetition_flat(flat: &[AstNode], arena: &mut AstArena, input: &str) -> AstNode {
     if flat.is_empty() {
         return store_array_node(&[], arena);
     }
@@ -161,11 +177,12 @@ fn flatten_repetition(items: &[AstNode], arena: &mut AstArena, input: &str) -> A
     // keep exactly the map iterations and drop text/other items.
     if flat.iter().any(|item| matches!(item, AstNode::Hash { .. })) {
         if flat.iter().all(|item| matches!(item, AstNode::Hash { .. })) {
-            return store_array_node(&flat, arena);
+            return store_array_node(flat, arena);
         }
         let hashes: Vec<AstNode> = flat
-            .into_iter()
+            .iter()
             .filter(|item| matches!(item, AstNode::Hash { .. }))
+            .cloned()
             .collect();
         return store_array_node(&hashes, arena);
     }
@@ -173,7 +190,7 @@ fn flatten_repetition(items: &[AstNode], arena: &mut AstArena, input: &str) -> A
     let mut first_input_offset: Option<u32> = None;
     let mut next_expected: Option<u32> = None;
     let mut contiguous = true;
-    for item in &flat {
+    for item in flat {
         match item {
             AstNode::InputRef { offset, length } => {
                 if first_input_offset.is_none() {
@@ -198,7 +215,7 @@ fn flatten_repetition(items: &[AstNode], arena: &mut AstArena, input: &str) -> A
                     parts.push(StrPart::Pool(*pool_index as usize));
                 }
             }
-            _ => return store_array_node(&flat, arena),
+            _ => return store_array_node(flat, arena),
         }
     }
     join_string_parts(&parts, input, first_input_offset, contiguous, arena)
@@ -247,8 +264,10 @@ impl StackText {
     fn as_str(&self) -> &str {
         match &self.heap {
             Some(heap) => heap.as_str(),
-            // SAFETY-free: the bytes were copied from a valid &str.
-            None => std::str::from_utf8(&self.buf[..self.len]).expect("text is valid UTF-8"),
+            // SAFETY: `new` copies `s[..len]` byte-for-byte from a
+            // valid `&str` and nothing mutates `buf` afterwards, so
+            // `buf[..len]` is valid UTF-8.
+            None => unsafe { std::str::from_utf8_unchecked(&self.buf[..self.len]) },
         }
     }
 }
@@ -302,35 +321,212 @@ fn join_string_parts(
     }
 }
 
-/// Transform a single-key hash: the key is kept on the stack across
-/// the recursive value transform (the common case; keys are short
-/// camelCase rule names).
-fn transform_single_key_hash(
-    key: &str,
-    value: &AstNode,
-    arena: &mut AstArena,
-    input: &str,
-) -> AstNode {
-    if raw_value_is_absent_maybe(value, arena) {
-        return wrap_with_key(key, AstNode::Nil, arena);
+/// The recursive normalizer: the arena, the source it was parsed from,
+/// and a reusable item stack. Each array node transforms its items onto
+/// `scratch` instead of allocating a fresh `Vec<AstNode>` per node
+/// (nested arrays push above their parent's range and truncate back on
+/// exit).
+struct Transform<'a> {
+    arena: &'a mut AstArena,
+    input: &'a str,
+    scratch: Vec<AstNode>,
+}
+
+impl<'a> Transform<'a> {
+    fn new(arena: &'a mut AstArena, input: &'a str) -> Self {
+        Self {
+            arena,
+            input,
+            scratch: Vec::new(),
+        }
     }
-    let transformed = transform(value, arena, input, true);
 
-    let is_tagged_repetition = is_tagged_with(value, ":repetition", arena);
-    let is_raw_array_repetition = raw_array_is_repetition(value, key, arena);
-    let is_empty_repetition = matches!(value, AstNode::Array { length: 0, .. });
-    let is_transformed_repetition = array_all_hash_with_key(&transformed, key, arena);
-    let is_repetition = is_tagged_repetition
-        || is_raw_array_repetition
-        || is_transformed_repetition
-        || is_empty_repetition;
+    /// Transform `len` items of the array pool starting at `start` and
+    /// push the results onto `self.scratch` (contiguously — nested
+    /// arrays truncate their own range before returning).
+    fn push_transformed_range(&mut self, start: usize, len: usize) {
+        for i in 0..len {
+            let item = self.arena.array_item_at(start, i);
+            let transformed = self.transform(&item, false);
+            self.scratch.push(transformed);
+        }
+    }
 
-    if is_repetition {
-        transform_repetition_value(key, &transformed, arena)
-    } else if matches!(&transformed, AstNode::Array { .. }) {
-        transform_array_value(key, transformed, arena)
-    } else {
-        wrap_with_key(key, transformed, arena)
+    /// Transform a single-key hash: the key is kept on the stack across
+    /// the recursive value transform (the common case; keys are short
+    /// camelCase rule names).
+    fn transform_single_key_hash(&mut self, key: &str, value: &AstNode) -> AstNode {
+        let raw_tag = array_tag(value, self.arena);
+        if matches!(raw_tag, Some(Tag::Maybe)) && raw_value_is_absent_maybe(value, self.arena) {
+            return wrap_with_key(key, AstNode::Nil, self.arena);
+        }
+        let transformed = self.transform(value, true);
+
+        // Short-circuit in cost order: the raw tag/empty checks are
+        // O(1) and settle the common cases before the raw-value and
+        // transformed-value scans.
+        let is_tagged_repetition = matches!(raw_tag, Some(Tag::Repetition));
+        let is_empty_repetition = matches!(value, AstNode::Array { length: 0, .. });
+        let is_repetition = is_tagged_repetition
+            || is_empty_repetition
+            || raw_array_is_repetition(value, key, self.arena)
+            || array_all_hash_with_key(&transformed, key, self.arena);
+
+        if is_repetition {
+            self.transform_repetition_value(key, &transformed)
+        } else if matches!(&transformed, AstNode::Array { .. }) {
+            self.transform_array_value(key, transformed)
+        } else {
+            wrap_with_key(key, transformed, self.arena)
+        }
+    }
+
+    /// Port of the Ruby transformer's transform_repetition_value.
+    fn transform_repetition_value(&mut self, key: &str, transformed: &AstNode) -> AstNode {
+        let result = match transformed {
+            AstNode::Array { pool_index, length } => {
+                let len = *length as usize;
+                let start = *pool_index as usize;
+                if len == 0 {
+                    store_array_node(&[], self.arena)
+                } else if (0..len)
+                    .all(|i| matches!(self.arena.array_item_at(start, i), AstNode::Hash { .. }))
+                {
+                    transformed.clone()
+                } else {
+                    let mut rewrapped: Vec<AstNode> = Vec::with_capacity(len);
+                    for i in 0..len {
+                        let item = self.arena.array_item_at(start, i);
+                        rewrapped.push(wrap_with_key(key, item, self.arena));
+                    }
+                    store_array_node(&rewrapped, self.arena)
+                }
+            }
+            other if is_empty_string_node(other, self.arena) => store_array_node(&[], self.arena),
+            other => other.clone(),
+        };
+        wrap_with_key(key, result, self.arena)
+    }
+
+    /// Port of the Ruby transformer's transform_array_value (non-repetition
+    /// arrays): empty arrays become an empty string, anything else is kept.
+    fn transform_array_value(&mut self, key: &str, transformed: AstNode) -> AstNode {
+        let value = if matches!(&transformed, AstNode::Array { length: 0, .. }) {
+            self.arena.intern_string("")
+        } else {
+            transformed
+        };
+        wrap_with_key(key, value, self.arena)
+    }
+
+    fn transform_multi_key_hash(&mut self, pool_index: usize, length: usize) -> AstNode {
+        let pairs = self.arena.get_hash_pairs_indexed(pool_index, length);
+        let mut transformed: Vec<(u32, AstNode)> = Vec::with_capacity(pairs.len());
+        for (key_index, value) in pairs {
+            let value = if raw_value_is_absent_maybe(&value, self.arena) {
+                AstNode::Nil
+            } else {
+                self.transform(&value, true)
+            };
+            transformed.push((key_index, value));
+        }
+        let (pool_idx, len) = self.arena.store_hash_indexed(&transformed);
+        AstNode::Hash {
+            pool_index: pool_idx,
+            length: len,
+        }
+    }
+
+    /// `to_parslet_compatible_in` — `named` is true exactly at a hash
+    /// value (each key's value is a Named capture's direct value), false
+    /// at sequence members and the root.
+    fn transform(&mut self, node: &AstNode, named: bool) -> AstNode {
+        match node {
+            AstNode::Array { pool_index, length } => {
+                let start = *pool_index as usize;
+                let len = *length as usize;
+                let tag = if len > 0 {
+                    let first = self.arena.array_item_at(start, 0);
+                    tag_kind(&first, self.arena)
+                } else {
+                    None
+                };
+                match tag {
+                    // A maybe flattens to its single value, never to an array.
+                    Some(Tag::Maybe) => {
+                        if len <= 1 {
+                            return self.arena.intern_string("");
+                        }
+                        let child = self.arena.array_item_at(start, 1);
+                        self.transform(&child, false)
+                    }
+                    // Repetitions keep their items (joined only when every
+                    // item is a string); they never merge named captures.
+                    // The EMPTY repetition is ruby's zero-match marker:
+                    // [] under a Named wrapper, "" (the zero-join) elsewhere.
+                    Some(Tag::Repetition) => {
+                        if len <= 1 {
+                            if named {
+                                return store_array_node(&[], self.arena);
+                            }
+                            return self.arena.intern_string("");
+                        }
+                        let base = self.scratch.len();
+                        self.push_transformed_range(start + 1, len - 1);
+                        let input = self.input;
+                        let arena = &mut *self.arena;
+                        let scratch = &mut self.scratch;
+                        let out = flatten_repetition(&scratch[base..base + len - 1], arena, input);
+                        scratch.truncate(base);
+                        out
+                    }
+                    // An empty :sequence matched no content and flattens to
+                    // "" (Ruby semantics; e.g. a labeled sequence of optional
+                    // clauses with none present).
+                    Some(Tag::Other) => {
+                        if len <= 1 {
+                            return self.arena.intern_string("");
+                        }
+                        let base = self.scratch.len();
+                        self.push_transformed_range(start + 1, len - 1);
+                        let input = self.input;
+                        let arena = &mut *self.arena;
+                        let scratch = &mut self.scratch;
+                        let out = flatten_sequence(&scratch[base..base + len - 1], arena, input);
+                        scratch.truncate(base);
+                        out
+                    }
+                    None => {
+                        if len == 0 {
+                            return AstNode::Array {
+                                pool_index: 0,
+                                length: 0,
+                            };
+                        }
+                        let base = self.scratch.len();
+                        self.push_transformed_range(start, len);
+                        let input = self.input;
+                        let arena = &mut *self.arena;
+                        let scratch = &mut self.scratch;
+                        let out = flatten_sequence(&scratch[base..base + len], arena, input);
+                        scratch.truncate(base);
+                        out
+                    }
+                }
+            }
+            AstNode::Hash { pool_index, length } => {
+                let start = *pool_index as usize;
+                let len = *length as usize;
+                if len == 1 {
+                    let (key_ref, value) = self.arena.hash_item_at(start, 0);
+                    let key = StackText::new(key_ref);
+                    self.transform_single_key_hash(key.as_str(), &value)
+                } else {
+                    self.transform_multi_key_hash(start, len)
+                }
+            }
+            other => other.clone(),
+        }
     }
 }
 
@@ -360,151 +556,6 @@ fn wrap_with_key(key: &str, value: AstNode, arena: &mut AstArena) -> AstNode {
     AstNode::Hash {
         pool_index: pool_idx,
         length: len,
-    }
-}
-
-/// Port of the Ruby transformer's transform_repetition_value.
-fn transform_repetition_value(key: &str, transformed: &AstNode, arena: &mut AstArena) -> AstNode {
-    let result = match transformed {
-        AstNode::Array { pool_index, length } => {
-            let len = *length as usize;
-            let start = *pool_index as usize;
-            if len == 0 {
-                store_array_node(&[], arena)
-            } else if (0..len)
-                .all(|i| matches!(arena.array_item_at(start, i), AstNode::Hash { .. }))
-            {
-                transformed.clone()
-            } else {
-                let mut rewrapped: Vec<AstNode> = Vec::with_capacity(len);
-                for i in 0..len {
-                    let item = arena.array_item_at(start, i);
-                    rewrapped.push(wrap_with_key(key, item, arena));
-                }
-                store_array_node(&rewrapped, arena)
-            }
-        }
-        other if is_empty_string_node(other, arena) => store_array_node(&[], arena),
-        other => other.clone(),
-    };
-    wrap_with_key(key, result, arena)
-}
-
-/// Port of the Ruby transformer's transform_array_value (non-repetition
-/// arrays): empty arrays become an empty string, anything else is kept.
-fn transform_array_value(key: &str, transformed: AstNode, arena: &mut AstArena) -> AstNode {
-    let value = if matches!(&transformed, AstNode::Array { length: 0, .. }) {
-        arena.intern_string("")
-    } else {
-        transformed
-    };
-    wrap_with_key(key, value, arena)
-}
-
-fn transform_multi_key_hash(
-    arena: &mut AstArena,
-    pool_index: usize,
-    length: usize,
-    input: &str,
-) -> AstNode {
-    let pairs = arena.get_hash_pairs_indexed(pool_index, length);
-    let mut transformed: Vec<(u32, AstNode)> = Vec::with_capacity(pairs.len());
-    for (key_index, value) in pairs {
-        let value = if raw_value_is_absent_maybe(&value, arena) {
-            AstNode::Nil
-        } else {
-            transform(&value, arena, input, true)
-        };
-        transformed.push((key_index, value));
-    }
-    let (pool_idx, len) = arena.store_hash_indexed(&transformed);
-    AstNode::Hash {
-        pool_index: pool_idx,
-        length: len,
-    }
-}
-
-/// `to_parslet_compatible_in` — `named` is true exactly at a hash
-/// value (each key's value is a Named capture's direct value), false
-/// at sequence members and the root.
-fn transform(node: &AstNode, arena: &mut AstArena, input: &str, named: bool) -> AstNode {
-    match node {
-        AstNode::Array { pool_index, length } => {
-            let start = *pool_index as usize;
-            let len = *length as usize;
-            let tag = if len > 0 {
-                let first = arena.array_item_at(start, 0);
-                tag_kind(&first, arena)
-            } else {
-                None
-            };
-            match tag {
-                // A maybe flattens to its single value, never to an array.
-                Some(Tag::Maybe) => {
-                    if len <= 1 {
-                        return arena.intern_string("");
-                    }
-                    let child = arena.array_item_at(start, 1);
-                    transform(&child, arena, input, false)
-                }
-                // Repetitions keep their items (joined only when every
-                // item is a string); they never merge named captures.
-                // The EMPTY repetition is ruby's zero-match marker:
-                // [] under a Named wrapper, "" (the zero-join) elsewhere.
-                Some(Tag::Repetition) => {
-                    if len <= 1 {
-                        if named {
-                            return store_array_node(&[], arena);
-                        }
-                        return arena.intern_string("");
-                    }
-                    let mut items: Vec<AstNode> = arena.array_iter_at(start + 1, len - 1).collect();
-                    transform_items_in_place(&mut items, arena, input);
-                    flatten_repetition(&items, arena, input)
-                }
-                // An empty :sequence matched no content and flattens to
-                // "" (Ruby semantics; e.g. a labeled sequence of optional
-                // clauses with none present).
-                Some(Tag::Other) => {
-                    if len <= 1 {
-                        return arena.intern_string("");
-                    }
-                    let mut items: Vec<AstNode> = arena.array_iter_at(start + 1, len - 1).collect();
-                    transform_items_in_place(&mut items, arena, input);
-                    flatten_sequence(&items, arena, input)
-                }
-                None => {
-                    let mut items: Vec<AstNode> = arena.array_iter_at(start, len).collect();
-                    if items.is_empty() {
-                        return AstNode::Array {
-                            pool_index: 0,
-                            length: 0,
-                        };
-                    }
-                    transform_items_in_place(&mut items, arena, input);
-                    flatten_sequence(&items, arena, input)
-                }
-            }
-        }
-        AstNode::Hash { pool_index, length } => {
-            let start = *pool_index as usize;
-            let len = *length as usize;
-            if len == 1 {
-                let (key_ref, value) = arena.hash_item_at(start, 0);
-                let key = StackText::new(key_ref);
-                transform_single_key_hash(key.as_str(), &value, arena, input)
-            } else {
-                transform_multi_key_hash(arena, start, len, input)
-            }
-        }
-        other => other.clone(),
-    }
-}
-
-fn transform_items_in_place(items: &mut [AstNode], arena: &mut AstArena, input: &str) {
-    for slot in items.iter_mut() {
-        let node = std::mem::replace(slot, AstNode::Nil);
-        *slot = transform(&node, arena, input, false);
     }
 }
 
@@ -653,23 +704,41 @@ fn flatten_sequence(items: &[AstNode], arena: &mut AstArena, input: &str) -> Ast
 
 /// Any key appears more than once across the sibling hashes (a hash's
 /// own pair count included). Key texts are interned, so comparing the
-/// borrowed text is comparing the key identity; one `Vec` + sort
-/// replaces the upstream per-node `HashMap` with its SipHash keys.
+/// borrowed text is comparing the key identity. The common sequences
+/// carry only a handful of keys and are checked on a stack array
+/// (no allocation); longer lists spill to one `Vec` + sort instead of
+/// the upstream per-node `HashMap` with its SipHash keys.
 fn has_repeated_key(items: &[AstNode], arena: &AstArena) -> bool {
-    let mut keys: Vec<&str> = Vec::new();
+    const INLINE: usize = 16;
+    let mut inline: [&str; INLINE] = [""; INLINE];
+    let mut inline_len = 0usize;
+    let mut spill: Vec<&str> = Vec::new();
     for item in items {
         if let AstNode::Hash { pool_index, length } = item {
             let start = *pool_index as usize;
             for i in 0..*length as usize {
-                keys.push(arena.hash_item(start, i).0);
+                let key = arena.hash_item(start, i).0;
+                if spill.is_empty() {
+                    if inline_len < INLINE {
+                        if inline[..inline_len].contains(&key) {
+                            return true;
+                        }
+                        inline[inline_len] = key;
+                        inline_len += 1;
+                        continue;
+                    }
+                    spill.reserve(INLINE + 8);
+                    spill.extend_from_slice(&inline[..inline_len]);
+                }
+                spill.push(key);
             }
         }
     }
-    if keys.len() < 2 {
+    if spill.is_empty() {
         return false;
     }
-    keys.sort_unstable();
-    keys.windows(2).any(|pair| pair[0] == pair[1])
+    spill.sort_unstable();
+    spill.windows(2).any(|pair| pair[0] == pair[1])
 }
 
 /// The single key of a single-key hash node, if it has exactly one.

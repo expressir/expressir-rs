@@ -48,7 +48,7 @@ use std::sync::OnceLock;
 
 use crate::normalize::to_parslet_compatible;
 #[cfg(not(target_arch = "wasm32"))]
-use parsanol::portable::{compile_bytecode, parse_with_vm, Program};
+use parsanol::portable::{compile_bytecode, Program};
 use parsanol::portable::{AstArena, Grammar, PortableParser, StackDispatch};
 
 /// The EXPRESS grammar source at edition 2 — the same .parg file the
@@ -152,11 +152,21 @@ impl ParsedTree {
     /// Not built for wasm32: the VM traps there (expressir-rs#279).
     #[cfg(not(target_arch = "wasm32"))]
     fn parse_vm(source: &str) -> Option<Self> {
+        use parsanol::portable::bytecode::{BytecodeVM, VMConfig};
+
         let grammar = grammar();
         let program = Self::vm_program()?;
         let mut arena = Box::new(AstArena::for_input(source.len()));
         arena.set_input(source.to_string());
-        let result = parse_with_vm(program, source, arena.as_mut()).ok()?;
+        // Drive the VM directly rather than through `parse_with_vm`:
+        // that wrapper returns `parse_with_vm_diag(..).0` but still
+        // materializes the furthest-failure diagnostics on every parse
+        // that backtracked (the expected labels of the deepest failure),
+        // which a full match never reads. `run` is the same
+        // `BytecodeVM::new(.., VMConfig::default()).run()` the wrapper
+        // invokes, so the result, arena writes and error are identical.
+        let mut vm = BytecodeVM::new(program, source, arena.as_mut(), VMConfig::default());
+        let result = vm.run().ok()?;
         if result.end_pos != source.len() {
             return None;
         }

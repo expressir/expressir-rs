@@ -13,6 +13,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Other
 
+- Release v2.5.31 by @[object]
+- Release v2.6.0 by @[object]
+- Delegate normalize to parsanol's to_parslet_compatible by @[object]
+- Adopt parsanol 1.8.40: edit-aware VM session, indexed normalize, SRL re-baseline by @[object]
+
+### Added
+
+- Lsp symbols/rename C ABI, full PyO3 surface, wasm concat source fallback by @[object]
+
+### Other
+
 - Delegate normalize to parsanol's to_parslet_compatible by @[object]
 - Adopt parsanol 1.8.40: edit-aware VM session, indexed normalize, SRL re-baseline by @[object]
 

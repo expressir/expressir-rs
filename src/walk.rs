@@ -14,13 +14,17 @@
 use parsanol::portable::{AstArena, AstNode};
 
 /// Value stored under `key` in a hash node. Allocation-free: keys are
-/// compared as borrowed `&str` and only the matched value is resolved.
+/// compared through their interned pool index (parsanol 1.8.40's
+/// `hash_key_index_at`, O(1) per slot) and only the matched value is
+/// resolved. The borrowed `hash_item` view is avoided: the engine
+/// builds it lazily across the whole hash pool.
 pub fn hash_get(arena: &AstArena, node: &AstNode, key: &str) -> Option<AstNode> {
     match node {
         AstNode::Hash { pool_index, length } => {
             let start = *pool_index as usize;
             for i in 0..*length as usize {
-                if arena.hash_item(start, i).0 == key {
+                let key_index = arena.hash_key_index_at(start, i);
+                if arena.get_string(key_index as usize) == key {
                     return Some(arena.hash_item_at(start, i).1);
                 }
             }

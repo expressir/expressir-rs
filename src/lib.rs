@@ -115,6 +115,21 @@ pub fn grammar() -> &'static Grammar {
     })
 }
 
+/// The embedded grammar's bytecode program, compiled once per process:
+/// the engine's bytecode VM (success-only memo + adaptive rule gate,
+/// parsanol-rs#1134/#1143) is the measured faster path on the SRL
+/// corpus. `None` when the compiler declines the grammar — the walker
+/// then serves every parse.
+///
+/// Not built for wasm32: the VM traps there (expressir-rs#279).
+#[cfg(not(target_arch = "wasm32"))]
+fn vm_program() -> Option<&'static Program> {
+    static PROGRAM: OnceLock<Option<Program>> = OnceLock::new();
+    PROGRAM
+        .get_or_init(|| compile_bytecode(grammar().clone()).ok())
+        .as_ref()
+}
+
 /// Parse `source` and return the parslet-shaped AST root plus the
 /// arena it lives in. The raw tagged tree (`:sequence`/`:repetition`
 /// arrays) is normalized with `to_parslet_compatible`, so the root
@@ -129,21 +144,6 @@ pub struct ParsedTree {
 }
 
 impl ParsedTree {
-    /// The embedded grammar's bytecode program, compiled once per
-    /// process: the engine's bytecode VM (success-only memo + adaptive
-    /// rule gate, parsanol-rs#1134/#1143) is the measured faster path
-    /// on the SRL corpus. `None` when the compiler declines the
-    /// grammar — the walker then serves every parse.
-    ///
-    /// Not built for wasm32: the VM traps there (expressir-rs#279).
-    #[cfg(not(target_arch = "wasm32"))]
-    fn vm_program() -> Option<&'static Program> {
-        static PROGRAM: OnceLock<Option<Program>> = OnceLock::new();
-        PROGRAM
-            .get_or_init(|| compile_bytecode(grammar().clone()).ok())
-            .as_ref()
-    }
-
     /// Parse `source` with the bytecode VM when its program is
     /// available and the parse runs to a full match; `None` hands the
     /// parse to the walker (refusal, short match, or a VM error),
@@ -155,7 +155,7 @@ impl ParsedTree {
         use parsanol::portable::bytecode::{BytecodeVM, VMConfig};
 
         let grammar = grammar();
-        let program = Self::vm_program()?;
+        let program = vm_program()?;
         let mut arena = Box::new(AstArena::for_input(source.len()));
         arena.set_input(source.to_string());
         // Drive the VM directly rather than through `parse_with_vm`:
@@ -267,35 +267,72 @@ impl ParsedTree {
 /// An incremental parse session over the EXPRESS grammar
 /// (lutaml/expressir-rs#254).
 ///
-/// Keeps parsanol's [`parsanol::IncrementalParser`] memo cache across
-/// edits, so an edit re-parses only what the edit invalidated, while
-/// the model wire stays byte-identical to a fresh [`ParsedTree::parse`]
-/// (the parity gate in `tests/incremental_parity.rs`).
+/// Keeps parsanol's incremental parse state across edits, so an edit
+/// re-parses only what the edit invalidated, while the model wire
+/// stays byte-identical to a fresh [`ParsedTree::parse`] (the parity
+/// gate in `tests/incremental_parity.rs`).
+///
+/// On native targets the session is parsanol's edit-aware bytecode-VM
+/// session ([`parsanol::portable::bytecode::VmSession`], parsanol
+/// 1.8.40): it carries the VM rule-call memo and the arena across
+/// edits, and its `VmSession::normalize` reuses normalized subtrees
+/// keyed by raw arena node identity, so both the parse and the
+/// normalize step skip the untouched regions. The EXPRESS grammar
+/// compiles to a reusable program (no lookbehind, word-boundary, LR
+/// run or host callbacks). Where the VM program does not compile, and
+/// on wasm32 (the VM traps there, expressir-rs#279), the session
+/// falls back to the incremental walker
+/// ([`parsanol::IncrementalParser`]).
 ///
 /// The session holds the source the tree currently reflects. After a
 /// failed edit the session has no tree and the next edit runs a full
 /// parse (re-seeding the cache), so a live editor can keep editing
 /// through syntax errors.
 pub struct IncrementalSession {
-    parser: parsanol::IncrementalParser<'static>,
+    backend: SessionBackend,
     source: String,
-    arena: Box<AstArena>,
-    root: Option<parsanol::portable::AstNode>,
+}
+
+/// The session's parse engine: the edit-aware bytecode-VM session when
+/// the VM program compiles (native targets), the incremental walker
+/// otherwise.
+enum SessionBackend {
+    #[cfg(not(target_arch = "wasm32"))]
+    Vm(Box<parsanol::portable::bytecode::VmSession>),
+    Walker {
+        parser: Box<parsanol::IncrementalParser<'static>>,
+        arena: Box<AstArena>,
+        root: Option<parsanol::portable::AstNode>,
+    },
 }
 
 impl IncrementalSession {
     /// Parse `source` and keep the session's cache for later edits.
     pub fn new(source: &str) -> Result<Self, parsanol::portable::ParseError> {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(program) = vm_program() {
+            use parsanol::portable::bytecode::VmSession;
+
+            let mut vm = VmSession::new(program.clone());
+            vm.parse(source)?;
+            vm.normalize(source);
+            return Ok(Self {
+                backend: SessionBackend::Vm(Box::new(vm)),
+                source: source.to_string(),
+            });
+        }
         let mut parser = parsanol::IncrementalParser::owned(grammar().clone());
         let mut arena = Box::new(AstArena::for_input(source.len()));
         arena.set_input(source.to_string());
         let raw = parser.parse(source, arena.as_mut())?;
         let root = to_parslet_compatible(&raw, arena.as_mut(), source);
         Ok(Self {
-            parser,
+            backend: SessionBackend::Walker {
+                parser: Box::new(parser),
+                arena,
+                root: Some(root),
+            },
             source: source.to_string(),
-            arena,
-            root: Some(root),
         })
     }
 
@@ -306,7 +343,11 @@ impl IncrementalSession {
 
     /// Whether the session holds a tree (false after a failed edit).
     pub fn has_tree(&self) -> bool {
-        self.root.is_some()
+        match &self.backend {
+            #[cfg(not(target_arch = "wasm32"))]
+            SessionBackend::Vm(vm) => vm.has_tree(),
+            SessionBackend::Walker { root, .. } => root.is_some(),
+        }
     }
 
     /// Apply one edit — replace the byte span `[offset, offset +
@@ -324,39 +365,72 @@ impl IncrementalSession {
         new_length: usize,
         new_source: &str,
     ) -> Result<(), parsanol::portable::ParseError> {
-        let mut arena = Box::new(AstArena::for_input(new_source.len()));
-        arena.set_input(new_source.to_string());
-        let outcome = if self.root.is_some() {
-            let edit = parsanol::Edit::replace(offset, old_length, new_length);
-            self.parser
-                .parse_with_edit(new_source, arena.as_mut(), edit)
-                .map(|result| result.ast)
-        } else {
-            self.parser.parse(new_source, arena.as_mut())
+        let outcome = match &mut self.backend {
+            #[cfg(not(target_arch = "wasm32"))]
+            SessionBackend::Vm(vm) => {
+                let outcome = if vm.has_tree() {
+                    let edit = parsanol::Edit::replace(offset, old_length, new_length);
+                    vm.parse_with_edit(new_source, edit)
+                } else {
+                    vm.parse(new_source)
+                };
+                // Re-normalize through the session's normalize cache:
+                // only the edited region and its path to the root
+                // re-normalize; untouched subtrees are shared with the
+                // previous result.
+                outcome.map(|_| {
+                    vm.normalize(new_source);
+                })
+            }
+            SessionBackend::Walker {
+                parser,
+                arena,
+                root,
+            } => {
+                let mut new_arena = Box::new(AstArena::for_input(new_source.len()));
+                new_arena.set_input(new_source.to_string());
+                let outcome = if root.is_some() {
+                    let edit = parsanol::Edit::replace(offset, old_length, new_length);
+                    parser
+                        .parse_with_edit(new_source, new_arena.as_mut(), edit)
+                        .map(|result| result.ast)
+                } else {
+                    parser.parse(new_source, new_arena.as_mut())
+                };
+                match outcome {
+                    Ok(raw) => {
+                        let new_root = to_parslet_compatible(&raw, new_arena.as_mut(), new_source);
+                        *arena = new_arena;
+                        *root = Some(new_root);
+                        Ok(())
+                    }
+                    Err(error) => {
+                        *root = None;
+                        Err(error)
+                    }
+                }
+            }
         };
         self.source = new_source.to_string();
-        match outcome {
-            Ok(raw) => {
-                let root = to_parslet_compatible(&raw, arena.as_mut(), new_source);
-                self.arena = arena;
-                self.root = Some(root);
-                Ok(())
-            }
-            Err(error) => {
-                self.root = None;
-                Err(error)
-            }
-        }
+        outcome
     }
 
     /// The parslet-shaped model root of the current tree, if any.
     pub fn root(&self) -> Option<&parsanol::portable::AstNode> {
-        self.root.as_ref()
+        match &self.backend {
+            #[cfg(not(target_arch = "wasm32"))]
+            SessionBackend::Vm(vm) => vm.normalized_root(),
+            SessionBackend::Walker { root, .. } => root.as_ref(),
+        }
     }
 
     /// The arena the current tree lives in, if any.
     pub fn arena(&self) -> Option<&AstArena> {
-        self.root.as_ref().map(|_| self.arena.as_ref())
+        match &self.backend {
+            #[cfg(not(target_arch = "wasm32"))]
+            SessionBackend::Vm(vm) => vm.normalized_root().map(|_| vm.arena()),
+            SessionBackend::Walker { arena, root, .. } => root.as_ref().map(|_| arena.as_ref()),
+        }
     }
 
     /// Emit the sparse lutaml-model wire JSON for the current tree —
@@ -365,9 +439,12 @@ impl IncrementalSession {
         &self,
         path: &str,
     ) -> Result<serde_json::Value, crate::model_json::ModelJsonError> {
-        let Some(root) = self.root.as_ref() else {
+        let Some(root) = self.root() else {
             return Err(crate::model_json::ModelJsonError::MissingNode);
         };
-        model_json(self.arena.as_ref(), root, path)
+        let Some(arena) = self.arena() else {
+            return Err(crate::model_json::ModelJsonError::MissingNode);
+        };
+        model_json(arena, root, path)
     }
 }

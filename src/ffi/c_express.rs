@@ -6,22 +6,29 @@
 //! string). The expansion entries (expressir-rs#294) add the remark
 //! scanner, the P28 readers, the interop writers, the evaluator,
 //! schema compare/patch, and the stateful incremental session handle.
+//! Round 3 (expressir-rs#301) adds the compact schema inventory, the
+//! formatter's `keep_untagged_remarks` pair, and the compiled-set and
+//! batch-compile handles.
 //!
 //! Error contract: every function returning a string returns NULL on
 //! failure and `expr_last_error()` then holds the message until the
-//! next call on the same thread. The session handle functions
-//! ([`expr_session_new`] and friends) return NULL from
-//! `expr_session_new`; a NULL, stale, or already-freed handle is
-//! rejected with the error slot set.
+//! next call on the same thread. The handle functions
+//! ([`expr_session_new`], [`expr_set_open`], [`expr_batch_start`] and
+//! friends) return NULL from the constructor; a NULL, stale, or
+//! already-freed handle is rejected with the error slot set.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::{c_char, CStr, CString};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{mpsc::Receiver, Arc, Mutex, OnceLock};
 
+use serde_json::Value as Wire;
+
+use crate::batch::{self, BatchOutcome};
+use crate::compiled_set::{self, CompiledFile, CompiledSet};
 use crate::model_json::ModelJsonError;
-use crate::IncrementalSession;
+use crate::{EditOutcome, IncrementalSession};
 
 thread_local! {
     static LAST_ERROR: RefCell<CString> = RefCell::new(CString::default());
@@ -86,6 +93,26 @@ pub extern "C" fn expr_parse_schema(source: *const c_char) -> *mut c_char {
     }
 }
 
+/// Parses an EXPRESS schema into the compact declaration inventory
+/// JSON (expressir-rs#301) — the same shape the wasm `parse_schema`
+/// export returns: an array of `{"name", "entities": [{"name",
+/// "attributes": [names]}]}` rows. NULL with the error slot set on a
+/// NULL or unparsable source.
+#[no_mangle]
+pub extern "C" fn expr_schema_inventory(source: *const c_char) -> *mut c_char {
+    let Some(source) = input(source) else {
+        set_error("source is NULL");
+        return std::ptr::null_mut();
+    };
+    match crate::wasm::parse_schema_json(source) {
+        Ok(json) => out(json),
+        Err(err) => {
+            set_error(&err);
+            std::ptr::null_mut()
+        }
+    }
+}
+
 /// Attaches remarks to a wire (tagged + untagged, the core-lane
 /// pipeline); `annotations` non-zero enables the EXPRESSdoc
 /// distinction. Returns the attached wire JSON.
@@ -126,6 +153,38 @@ pub extern "C" fn expr_format(wire_json: *const c_char, no_remarks: i32) -> *mut
         }
     };
     out(crate::formatter::format(&wire, no_remarks != 0))
+}
+
+/// Formats a wire with the formatter's full flag pair
+/// (expressir-rs#301) — the ruby
+/// `Core.format_model_hash(wire, no_remarks, keep_untagged_remarks)`:
+/// `no_remarks` non-zero strips remarks, `keep_untagged_remarks`
+/// non-zero keeps the source's untagged remarks in the plain
+/// (`no_remarks`) form. [`expr_format`] is the
+/// `keep_untagged_remarks = false` call. NULL with the error slot set
+/// on a NULL or malformed wire.
+#[no_mangle]
+pub extern "C" fn expr_format_options(
+    wire_json: *const c_char,
+    no_remarks: i32,
+    keep_untagged_remarks: i32,
+) -> *mut c_char {
+    let Some(wire_json) = input(wire_json) else {
+        set_error("wire_json is NULL");
+        return std::ptr::null_mut();
+    };
+    let wire: Wire = match serde_json::from_str(&wire_json) {
+        Ok(value) => value,
+        Err(err) => {
+            set_error(&format!("wire json: {err}"));
+            return std::ptr::null_mut();
+        }
+    };
+    out(crate::formatter::format_with_keep(
+        &wire,
+        no_remarks != 0,
+        keep_untagged_remarks != 0,
+    ))
 }
 
 /// Runs the checker over a wire; `dialect` may be NULL. Returns the
@@ -888,17 +947,53 @@ pub extern "C" fn expr_schema_patch(
 }
 
 // ---------------------------------------------------------------------
+// Handle registries (expressir-rs#294, #301)
+// ---------------------------------------------------------------------
+//
+// Handles are non-zero ids carried as opaque pointer values — the
+// engine never dereferences them and allocates nothing at the pointer
+// address. Live objects sit in process-global registries keyed by that
+// id (each behind its own mutex), so a NULL, stale, wrong-kind, or
+// already-freed handle is rejected with the last-error slot instead of
+// being read, and freeing twice is a no-op. One id counter feeds every
+// registry, so an id from one kind can never alias an entry in another.
+
+fn handle_id<T>(handle: *mut T) -> Option<usize> {
+    if handle.is_null() {
+        None
+    } else {
+        Some(handle.addr())
+    }
+}
+
+fn next_handle_id() -> usize {
+    static NEXT: AtomicUsize = AtomicUsize::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+fn lookup_in<T: Clone>(registry: &Mutex<HashMap<usize, T>>, id: usize) -> Option<T> {
+    registry
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(&id)
+        .cloned()
+}
+
+fn remove_from<T>(registry: &Mutex<HashMap<usize, T>>, handle: *mut impl Sized) {
+    if let Some(id) = handle_id(handle as *mut ()) {
+        let removed = registry
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&id);
+        drop(removed);
+    }
+}
+
+// ---------------------------------------------------------------------
 // Incremental session handle (expressir-rs#294)
 // ---------------------------------------------------------------------
 
 /// Opaque handle to an incremental session (see [`expr_session_new`]).
-///
-/// Handles are non-zero ids carried as opaque pointer values — the
-/// engine never dereferences them and allocates nothing at the
-/// pointer address. The live sessions sit in a process-global
-/// registry keyed by that id (each behind its own mutex), so a NULL,
-/// stale, or already-freed handle is rejected with the last-error slot
-/// instead of being read, and freeing twice is a no-op.
 pub enum ExprSession {}
 
 type SessionHandle = Arc<Mutex<IncrementalSession>>;
@@ -908,21 +1003,8 @@ fn session_registry() -> &'static Mutex<HashMap<usize, SessionHandle>> {
     REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn next_session_id() -> usize {
-    static NEXT: AtomicUsize = AtomicUsize::new(1);
-    NEXT.fetch_add(1, Ordering::Relaxed)
-}
-
 fn lookup_session(handle: *mut ExprSession) -> Option<SessionHandle> {
-    if handle.is_null() {
-        return None;
-    }
-    let id = handle.addr();
-    session_registry()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .get(&id)
-        .cloned()
+    lookup_in(session_registry(), handle_id(handle)?)
 }
 
 /// Opens an incremental session over `source`; returns its opaque
@@ -938,7 +1020,7 @@ pub extern "C" fn expr_session_new(source: *const c_char) -> *mut ExprSession {
     };
     match IncrementalSession::new(&source) {
         Ok(session) => {
-            let id = next_session_id();
+            let id = next_handle_id();
             session_registry()
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -979,29 +1061,13 @@ pub extern "C" fn expr_session_apply_edit(
     let mut session = session
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let current = session.source();
-    if start_byte > end_byte || end_byte > current.len() {
-        set_error(&format!(
-            "edit range [{start_byte}, {end_byte}) is out of bounds for source length {}",
-            current.len()
-        ));
-        return std::ptr::null_mut();
-    }
-    if !current.is_char_boundary(start_byte) || !current.is_char_boundary(end_byte) {
-        set_error(&format!(
-            "edit range [{start_byte}, {end_byte}) is not on UTF-8 character boundaries"
-        ));
-        return std::ptr::null_mut();
-    }
-    let old_length = end_byte - start_byte;
-    let mut new_source = String::with_capacity(current.len() - old_length + replacement.len());
-    new_source.push_str(&current[..start_byte]);
-    new_source.push_str(&replacement);
-    new_source.push_str(&current[end_byte..]);
-    let outcome = session.apply_edit(start_byte, old_length, replacement.len(), &new_source);
-    let result = match outcome {
-        Ok(()) => serde_json::json!({ "ok": true }),
-        Err(err) => serde_json::json!({ "ok": false, "error": format!("{err:?}") }),
+    let result = match session.apply_edit_range(start_byte, end_byte, &replacement) {
+        Ok(EditOutcome::Applied) => serde_json::json!({ "ok": true }),
+        Ok(EditOutcome::ParseFailed(error)) => serde_json::json!({ "ok": false, "error": error }),
+        Err(message) => {
+            set_error(&message);
+            return std::ptr::null_mut();
+        }
     };
     match serde_json::to_string(&result) {
         Ok(json) => out(json),
@@ -1046,13 +1112,561 @@ pub extern "C" fn expr_session_wire(handle: *mut ExprSession) -> *mut c_char {
 /// error slot set.
 #[no_mangle]
 pub extern "C" fn expr_session_free(handle: *mut ExprSession) {
-    if handle.is_null() {
-        return;
+    remove_from(session_registry(), handle);
+}
+
+// ---------------------------------------------------------------------
+// Compiled set handles (expressir-rs#301)
+// ---------------------------------------------------------------------
+
+/// Opaque handle to a compiled-set reader (see [`expr_set_open`]).
+pub enum ExprSet {}
+
+/// A reader over a compiled-set artifact: the immutable set plus the
+/// cursor [`expr_set_next`] advances in artifact order.
+struct SetState {
+    set: CompiledSet,
+    next_index: usize,
+}
+
+type SetHandle = Arc<Mutex<SetState>>;
+
+fn set_registry() -> &'static Mutex<HashMap<usize, SetHandle>> {
+    static REGISTRY: OnceLock<Mutex<HashMap<usize, SetHandle>>> = OnceLock::new();
+    REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn lookup_set(handle: *mut ExprSet) -> Option<SetHandle> {
+    lookup_in(set_registry(), handle_id(handle)?)
+}
+
+/// The artifact header as the FFI JSON object: the producing identity
+/// and the set digest, plus the file count.
+fn set_header_json(set: &CompiledSet) -> Wire {
+    serde_json::json!({
+        "magic": String::from_utf8_lossy(&set.header.magic),
+        "format_version": set.header.format_version,
+        "expressir_version": set.header.expressir_version,
+        "grammar_digest": set.header.grammar_digest,
+        "set_digest": set.header.set_digest,
+        "count": set.files.len(),
+    })
+}
+
+/// A caller-supplied identity string, or the engine's own when the
+/// argument is NULL or empty.
+fn identity_or(value: Option<String>, default: impl FnOnce() -> String) -> String {
+    match value {
+        Some(value) if !value.is_empty() => value,
+        _ => default(),
     }
-    let id = handle.addr();
-    let removed = session_registry()
+}
+
+fn parse_read_paths(read_paths_json: &str) -> Result<serde_json::Map<String, Wire>, String> {
+    match serde_json::from_str::<Wire>(read_paths_json) {
+        Ok(Wire::Object(map)) => Ok(map),
+        Ok(_) => Err("read_paths_json must be a JSON object".to_string()),
+        Err(err) => Err(format!("read_paths json: {err}")),
+    }
+}
+
+/// One compiled-set file as the FFI JSON object `{"wire_path",
+/// "wire"}`: the stored wire parsed back into JSON (errors name the
+/// file; a corrupt stored wire fails here, as it fails the ruby
+/// `Set#next` hydration).
+fn compiled_file_json(file: &CompiledFile) -> Result<String, String> {
+    let wire = file
+        .wire()
+        .map_err(|err| format!("{}: {err}", file.wire_path))?;
+    serde_json::to_string(&serde_json::json!({
+        "wire_path": file.wire_path,
+        "wire": wire,
+    }))
+    .map_err(|err| format!("serialize: {err}"))
+}
+
+#[derive(serde::Deserialize)]
+struct CompiledFileInput {
+    wire_path: String,
+    source_sha: String,
+    wire_json: String,
+}
+
+/// Writes a compiled-set artifact from JSON entries — the ruby
+/// `Core.write_set`. `files_json` is a JSON array of `{"wire_path",
+/// "source_sha", "wire_json"}` objects (the compiled-set file shape;
+/// `wire_json` is the wire JSON as a string); `out_path` is the
+/// artifact path to write (atomically). `expressir_version` and
+/// `grammar_digest` NULL or empty select the engine's own
+/// [`VERSION`](crate::VERSION) and [`grammar_digest`](crate::grammar_digest).
+/// Returns the artifact header JSON (`magic`, `format_version`,
+/// `expressir_version`, `grammar_digest`, `set_digest`, `count`).
+#[no_mangle]
+pub extern "C" fn expr_set_write(
+    files_json: *const c_char,
+    out_path: *const c_char,
+    expressir_version: *const c_char,
+    grammar_digest: *const c_char,
+) -> *mut c_char {
+    let Some(files_json) = input(files_json) else {
+        set_error("files_json is NULL");
+        return std::ptr::null_mut();
+    };
+    let Some(out_path) = input(out_path) else {
+        set_error("out_path is NULL");
+        return std::ptr::null_mut();
+    };
+    let files: Vec<CompiledFileInput> = match serde_json::from_str(&files_json) {
+        Ok(files) => files,
+        Err(err) => {
+            set_error(&format!("files json: {err}"));
+            return std::ptr::null_mut();
+        }
+    };
+    let expressir_version = identity_or(input(expressir_version), || crate::VERSION.to_string());
+    let grammar_digest = identity_or(input(grammar_digest), crate::grammar_digest);
+    let files: Vec<CompiledFile> = files
+        .into_iter()
+        .map(|file| CompiledFile {
+            wire_path: file.wire_path,
+            source_sha: file.source_sha,
+            wire_json: file.wire_json,
+        })
+        .collect();
+    let set = CompiledSet::build(files, &expressir_version, &grammar_digest);
+    if let Err(err) = set.write_to(&out_path) {
+        set_error(&format!("compiled set {out_path}: {err}"));
+        return std::ptr::null_mut();
+    }
+    match serde_json::to_string(&set_header_json(&set)) {
+        Ok(json) => out(json),
+        Err(err) => {
+            set_error(&format!("serialize: {err}"));
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// Opens a compiled-set artifact read from disk; returns its opaque
+/// handle, or NULL with the error slot set when the file cannot be
+/// read, decodes, or carries the wrong magic or format version (the
+/// ruby `Core::Set.open`). Release the handle with
+/// [`expr_set_free`].
+#[no_mangle]
+pub extern "C" fn expr_set_open(path: *const c_char) -> *mut ExprSet {
+    let Some(path) = input(path) else {
+        set_error("path is NULL");
+        return std::ptr::null_mut();
+    };
+    match CompiledSet::read_from(&path) {
+        Ok(set) => {
+            let id = next_handle_id();
+            let state = SetState { set, next_index: 0 };
+            set_registry()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .insert(id, Arc::new(Mutex::new(state)));
+            std::ptr::without_provenance_mut(id)
+        }
+        Err(err) => {
+            set_error(&format!("compiled set {path}: {err}"));
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// The artifact header JSON of an open set — the same object
+/// [`expr_set_write`] returns (the ruby `Set#digest` carries only
+/// `set_digest`; see [`expr_set_digest`]).
+#[no_mangle]
+pub extern "C" fn expr_set_header(handle: *mut ExprSet) -> *mut c_char {
+    let Some(state) = lookup_set(handle) else {
+        set_error("set handle is NULL or invalid");
+        return std::ptr::null_mut();
+    };
+    let state = state
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    match serde_json::to_string(&set_header_json(&state.set)) {
+        Ok(json) => out(json),
+        Err(err) => {
+            set_error(&format!("serialize: {err}"));
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// The artifact's set digest (SHA-256 hex over its sorted
+/// `wire_path\0source_sha` pairs) as plain text — the ruby
+/// `Set#digest`. NULL with the error slot set for a NULL or stale
+/// handle.
+#[no_mangle]
+pub extern "C" fn expr_set_digest(handle: *mut ExprSet) -> *mut c_char {
+    let Some(state) = lookup_set(handle) else {
+        set_error("set handle is NULL or invalid");
+        return std::ptr::null_mut();
+    };
+    let state = state
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    out(state.set.header.set_digest.clone())
+}
+
+/// The number of compiled files in the set — the ruby `Set#count`, or
+/// -1 with the error slot set for a NULL or stale handle.
+#[no_mangle]
+pub extern "C" fn expr_set_count(handle: *mut ExprSet) -> i64 {
+    let Some(state) = lookup_set(handle) else {
+        set_error("set handle is NULL or invalid");
+        return -1;
+    };
+    let state = state
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    state.set.files.len() as i64
+}
+
+/// Every wire path in the artifact, in artifact order, as a JSON array
+/// of strings — the ruby `Set#wire_paths` (no wire decoding). NULL
+/// with the error slot set for a NULL or stale handle.
+#[no_mangle]
+pub extern "C" fn expr_set_wire_paths(handle: *mut ExprSet) -> *mut c_char {
+    let Some(state) = lookup_set(handle) else {
+        set_error("set handle is NULL or invalid");
+        return std::ptr::null_mut();
+    };
+    let state = state
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let paths: Vec<serde_json::Value> = state
+        .set
+        .files
+        .iter()
+        .map(|file| serde_json::Value::from(file.wire_path.as_str()))
+        .collect();
+    match serde_json::to_string(&paths) {
+        Ok(json) => out(json),
+        Err(err) => {
+            set_error(&format!("serialize: {err}"));
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// The next file in artifact order as `{"wire_path", "wire"}`, or the
+/// JSON literal `null` once the cursor has drained — the ruby
+/// `Set#next`. NULL with the error slot set for a NULL or stale
+/// handle, or when the stored wire does not decode (the cursor still
+/// advances past the corrupt file, as in ruby).
+#[no_mangle]
+pub extern "C" fn expr_set_next(handle: *mut ExprSet) -> *mut c_char {
+    let Some(state) = lookup_set(handle) else {
+        set_error("set handle is NULL or invalid");
+        return std::ptr::null_mut();
+    };
+    let mut state = state
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let index = state.next_index;
+    if index >= state.set.files.len() {
+        return out("null".to_string());
+    }
+    state.next_index += 1;
+    match compiled_file_json(&state.set.files[index]) {
+        Ok(json) => out(json),
+        Err(err) => {
+            set_error(&err);
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// One file addressed by wire path as `{"wire_path", "wire"}` — the
+/// ruby `Set#hydrate_one` lazy access, which does not move the
+/// [`expr_set_next`] cursor. NULL with the error slot set for a NULL
+/// or stale handle, an unknown wire path, or a stored wire that does
+/// not decode.
+#[no_mangle]
+pub extern "C" fn expr_set_hydrate_one(
+    handle: *mut ExprSet,
+    wire_path: *const c_char,
+) -> *mut c_char {
+    let Some(state) = lookup_set(handle) else {
+        set_error("set handle is NULL or invalid");
+        return std::ptr::null_mut();
+    };
+    let Some(wire_path) = input(wire_path) else {
+        set_error("wire_path is NULL");
+        return std::ptr::null_mut();
+    };
+    let state = state
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let Some(file) = state
+        .set
+        .files
+        .iter()
+        .find(|file| file.wire_path == wire_path)
+    else {
+        set_error(&format!("wire path {wire_path} not in compiled set"));
+        return std::ptr::null_mut();
+    };
+    match compiled_file_json(file) {
+        Ok(json) => out(json),
+        Err(err) => {
+            set_error(&err);
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// Whether the artifact still matches the given sources — the ruby
+/// `Set#matches_sources`. `read_paths_json` is a JSON object mapping
+/// wire path to the physical source path to digest; returns the JSON
+/// literal `true` or `false`, or `null` when any wire path is absent
+/// from the mapping (or mapped to a non-string) so no verdict is
+/// possible. NULL with the error slot set for a NULL or stale handle
+/// or malformed `read_paths_json`.
+#[no_mangle]
+pub extern "C" fn expr_set_matches_sources(
+    handle: *mut ExprSet,
+    read_paths_json: *const c_char,
+) -> *mut c_char {
+    let Some(state) = lookup_set(handle) else {
+        set_error("set handle is NULL or invalid");
+        return std::ptr::null_mut();
+    };
+    let Some(read_paths_json) = input(read_paths_json) else {
+        set_error("read_paths_json is NULL");
+        return std::ptr::null_mut();
+    };
+    let read_paths = match parse_read_paths(&read_paths_json) {
+        Ok(map) => map,
+        Err(message) => {
+            set_error(&message);
+            return std::ptr::null_mut();
+        }
+    };
+    let state = state
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let verdict = state.set.matches_sources(&|wire_path| {
+        read_paths
+            .get(wire_path)
+            .and_then(Wire::as_str)
+            .map(str::to_string)
+    });
+    let result = match verdict {
+        Some(true) => Wire::Bool(true),
+        Some(false) => Wire::Bool(false),
+        None => Wire::Null,
+    };
+    out(result.to_string())
+}
+
+/// Releases a compiled-set handle from [`expr_set_open`]. NULL handles
+/// and handles that were already freed are ignored; any later use of
+/// the freed handle is rejected with the error slot set.
+#[no_mangle]
+pub extern "C" fn expr_set_free(handle: *mut ExprSet) {
+    remove_from(set_registry(), handle);
+}
+
+// ---------------------------------------------------------------------
+// Batch compile handles (expressir-rs#301)
+// ---------------------------------------------------------------------
+
+/// Opaque handle to a running batch compile (see [`expr_batch_start`]).
+pub enum ExprBatch {}
+
+/// A live batch compile: the workers' outcome channel plus the
+/// successful wires retained for [`expr_batch_write_set`].
+struct BatchState {
+    rx: Receiver<BatchOutcome>,
+    /// Successful wires in completion order (sorted to job order at
+    /// write time).
+    wires: Vec<(String, Wire)>,
+    /// The jobs' wire paths in input order — the artifact layout must
+    /// be deterministic regardless of completion order.
+    order: Vec<String>,
+}
+
+type BatchHandle = Arc<Mutex<BatchState>>;
+
+fn batch_registry() -> &'static Mutex<HashMap<usize, BatchHandle>> {
+    static REGISTRY: OnceLock<Mutex<HashMap<usize, BatchHandle>>> = OnceLock::new();
+    REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn lookup_batch(handle: *mut ExprBatch) -> Option<BatchHandle> {
+    lookup_in(batch_registry(), handle_id(handle)?)
+}
+
+/// Starts a batch compile — the ruby `Core::BatchStream.start`.
+/// `jobs_json` is a JSON array of `[read_path, wire_path]` pairs
+/// (the ruby jobs array); `workers` 0 selects the available
+/// parallelism. Returns the opaque handle, or NULL with the error slot
+/// set on NULL jobs or malformed JSON. Outcomes are pulled in
+/// completion order with [`expr_batch_next`]; release the handle with
+/// [`expr_batch_free`].
+#[no_mangle]
+pub extern "C" fn expr_batch_start(jobs_json: *const c_char, workers: usize) -> *mut ExprBatch {
+    let Some(jobs_json) = input(jobs_json) else {
+        set_error("jobs_json is NULL");
+        return std::ptr::null_mut();
+    };
+    let jobs: Vec<(String, String)> = match serde_json::from_str(&jobs_json) {
+        Ok(jobs) => jobs,
+        Err(err) => {
+            set_error(&format!("jobs json: {err}"));
+            return std::ptr::null_mut();
+        }
+    };
+    let order = jobs
+        .iter()
+        .map(|(_, wire_path)| wire_path.clone())
+        .collect();
+    let state = BatchState {
+        rx: batch::parse_batch(jobs, workers),
+        wires: Vec::new(),
+        order,
+    };
+    let id = next_handle_id();
+    batch_registry()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .remove(&id);
-    drop(removed);
+        .insert(id, Arc::new(Mutex::new(state)));
+    std::ptr::without_provenance_mut(id)
+}
+
+/// The next batch outcome as JSON — the ruby `BatchStream#next`: a
+/// success is `{"wire_path", "ok": true, "wire"}` (the wire is also
+/// retained in the handle for [`expr_batch_write_set`]) and a failure
+/// is `{"wire_path", "ok": false, "error"}`; the JSON literal `null`
+/// once the queue has drained. NULL with the error slot set for a
+/// NULL or stale handle.
+#[no_mangle]
+pub extern "C" fn expr_batch_next(handle: *mut ExprBatch) -> *mut c_char {
+    let Some(state) = lookup_batch(handle) else {
+        set_error("batch handle is NULL or invalid");
+        return std::ptr::null_mut();
+    };
+    let mut state = state
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let Ok(outcome) = state.rx.recv() else {
+        return out("null".to_string());
+    };
+    let BatchOutcome { path, result } = outcome;
+    let value = match result {
+        Ok(wire) => {
+            state.wires.push((path.clone(), wire.clone()));
+            serde_json::json!({ "wire_path": path, "ok": true, "wire": wire })
+        }
+        Err(message) => serde_json::json!({ "wire_path": path, "ok": false, "error": message }),
+    };
+    match serde_json::to_string(&value) {
+        Ok(json) => out(json),
+        Err(err) => {
+            set_error(&format!("serialize: {err}"));
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// Writes a compiled-set artifact from this batch's retained successful
+/// wires — the ruby `BatchStream#write_set`. Files are laid out in job
+/// order regardless of completion order. `read_paths_json` is a JSON
+/// object mapping each retained wire path to its physical source path
+/// (digested for `source_sha`); a retained wire path absent from the
+/// mapping is an error, as in ruby. `expressir_version` and
+/// `grammar_digest` NULL or empty select the engine's own values.
+/// Returns the artifact header JSON, like [`expr_set_write`].
+#[no_mangle]
+pub extern "C" fn expr_batch_write_set(
+    handle: *mut ExprBatch,
+    out_path: *const c_char,
+    read_paths_json: *const c_char,
+    expressir_version: *const c_char,
+    grammar_digest: *const c_char,
+) -> *mut c_char {
+    let Some(state) = lookup_batch(handle) else {
+        set_error("batch handle is NULL or invalid");
+        return std::ptr::null_mut();
+    };
+    let Some(out_path) = input(out_path) else {
+        set_error("out_path is NULL");
+        return std::ptr::null_mut();
+    };
+    let Some(read_paths_json) = input(read_paths_json) else {
+        set_error("read_paths_json is NULL");
+        return std::ptr::null_mut();
+    };
+    let read_paths = match parse_read_paths(&read_paths_json) {
+        Ok(map) => map,
+        Err(message) => {
+            set_error(&message);
+            return std::ptr::null_mut();
+        }
+    };
+    let expressir_version = identity_or(input(expressir_version), || crate::VERSION.to_string());
+    let grammar_digest = identity_or(input(grammar_digest), crate::grammar_digest);
+    let (mut wires, order) = {
+        let state = state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        (state.wires.clone(), state.order.clone())
+    };
+    let position: HashMap<&str, usize> = order
+        .iter()
+        .enumerate()
+        .map(|(index, path)| (path.as_str(), index))
+        .collect();
+    wires.sort_by_key(|(wire_path, _)| {
+        position
+            .get(wire_path.as_str())
+            .copied()
+            .unwrap_or(usize::MAX)
+    });
+    let mut files = Vec::with_capacity(wires.len());
+    for (wire_path, wire) in wires {
+        let Some(read_path) = read_paths.get(&wire_path).and_then(Wire::as_str) else {
+            set_error(&format!("wire path {wire_path} is not in read_paths"));
+            return std::ptr::null_mut();
+        };
+        let wire_json = match serde_json::to_string(&wire) {
+            Ok(text) => text,
+            Err(err) => {
+                set_error(&format!("wire encode {wire_path}: {err}"));
+                return std::ptr::null_mut();
+            }
+        };
+        files.push(CompiledFile {
+            wire_path,
+            source_sha: compiled_set::file_sha256(read_path),
+            wire_json,
+        });
+    }
+    let set = CompiledSet::build(files, &expressir_version, &grammar_digest);
+    if let Err(err) = set.write_to(&out_path) {
+        set_error(&format!("compiled set {out_path}: {err}"));
+        return std::ptr::null_mut();
+    }
+    match serde_json::to_string(&set_header_json(&set)) {
+        Ok(json) => out(json),
+        Err(err) => {
+            set_error(&format!("serialize: {err}"));
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// Releases a batch handle from [`expr_batch_start`]. Dropping the
+/// handle drops the outcome receiver, which stops workers from
+/// compiling further jobs; NULL handles and repeated frees are no-ops,
+/// and any later use of the freed handle is rejected with the error
+/// slot set.
+#[no_mangle]
+pub extern "C" fn expr_batch_free(handle: *mut ExprBatch) {
+    remove_from(batch_registry(), handle);
 }

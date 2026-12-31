@@ -378,6 +378,118 @@ Contract notes:
   and error paths and byte parity with the internal modules. The
   Python/TypeScript wrapper updates are separate binding PRs.
 
+## FFI round 3 (expressir-rs #301, 2026-12-31)
+
+The remaining engine-side binding gaps are exported across the three
+FFI faces:
+
+| Feature | C ABI (`src/ffi/c_express.rs`) | PyO3 (`expressir._native`, `--features pyo3`) | wasm (`src/wasm.rs`, wasm32 bindings) |
+|---|---|---|---|
+| Compact schema inventory | `expr_schema_inventory(source)` | `schema_inventory(source)` | `parse_schema(source)` (already the compact inventory) |
+| Format options | `expr_format_options(wire_json, no_remarks, keep_untagged_remarks)` | `format_options(wire_json, no_remarks, keep_untagged_remarks)` | `format_with_options(wire_json, no_remarks, keep_untagged_remarks)` |
+| Incremental session | `expr_session_new/apply_edit/wire/free` (unchanged) | `Session` (unchanged) | `Session` class: `new Session(source)`, `apply_edit(start_byte, end_byte, replacement)`, `wire()`, generated `free()` |
+| Compiled-set write | `expr_set_write(files_json, out_path, expressir_version, grammar_digest)` -> header JSON | `set_write(files_json, out_path, expressir_version=None, grammar_digest=None)` -> header JSON | — (filesystem; native only) |
+| Compiled-set reader | `expr_set_open(path)` -> handle; `expr_set_header(handle)`; `expr_set_digest(handle)`; `expr_set_count(handle)`; `expr_set_wire_paths(handle)`; `expr_set_next(handle)`; `expr_set_hydrate_one(handle, wire_path)`; `expr_set_matches_sources(handle, read_paths_json)`; `expr_set_free(handle)` | `Set(path)`: `header()`, `digest()`, `count()`, `wire_paths()`, `next()`, `hydrate_one(wire_path)`, `matches_sources(read_paths_json)`; freed on drop | — (native only) |
+| Batch compile | `expr_batch_start(jobs_json, workers)` -> handle; `expr_batch_next(handle)`; `expr_batch_write_set(handle, out_path, read_paths_json, expressir_version, grammar_digest)`; `expr_batch_free(handle)` | `BatchStream(jobs_json, workers=0)`: `next()`, `write_set(out_path, read_paths_json, expressir_version=None, grammar_digest=None)`; freed on drop | — (native only) |
+
+Contract notes:
+
+- `expr_schema_inventory` returns the wasm `parse_schema` shape:
+  `[{"name", "entities": [{"name", "attributes": [names]}]}]`, so a
+  Python/TS caller gets the compact view without the full model wire.
+  NULL or an unparsable source is NULL + error slot (PyO3
+  `RuntimeError`).
+- `expr_format_options` is the ruby
+  `Core.format_model_hash(wire, no_remarks, keep_untagged_remarks)`;
+  the existing `expr_format` / `format` / `expr_format_options(x, n,
+  0)` signatures are unchanged (`expr_format(wire, no_remarks)` equals
+  `expr_format_options(wire, no_remarks, 0)`). `keep_untagged_remarks`
+  only has an observable effect when `no_remarks` is set.
+- wasm `Session`: `new Session(source)` throws on an unparsable
+  source; `apply_edit(start_byte, end_byte, replacement)` replaces the
+  byte span `[start_byte, end_byte)` of the session's own source and
+  returns the result JSON `{"ok":true}` / `{"ok":false,"error":"..."}`;
+  `wire()` returns the model wire JSON (`source.exp`), or throws when
+  the session holds no tree after a failed edit. Out-of-range,
+  reversed, or mid-UTF-8 spans throw and leave the session untouched.
+  wasm32 runs the incremental walker
+  (`parsanol::IncrementalParser`; the VM traps there, expressir-rs#279);
+  the engine half is `wasm::SessionState` (shared with the C ABI's
+  `IncrementalSession::apply_edit_range`), pinned natively in
+  `tests/wasm_surface.rs` and exercised on wasm32 itself: a
+  wasm32-wasip1 probe under Node WASI ran `SessionState::new`,
+  `wire`, `apply_edit` (valid edit, syntax-error edit + `no tree`,
+  repair, out-of-bounds) and `format_with_options_json` green
+  (`wasm32-unknown-unknown` `cargo check --lib` is also clean). The
+  generated `free()` drops the session state.
+- Compiled-set JSON shapes (C ABI and PyO3):
+  - `files_json` is a JSON array of `{"wire_path", "source_sha",
+    "wire_json"}` objects (`wire_json` is the wire JSON as a string) —
+    the ruby `Core.write_set` entries.
+  - `expr_set_write` / `expr_batch_write_set` return the artifact
+    header JSON `{"magic":"EXSCS1","format_version":1,
+    "expressir_version","grammar_digest","set_digest","count"}`;
+    `expressir_version` / `grammar_digest` NULL or empty select the
+    engine's `VERSION` / `grammar_digest()`.
+  - `expr_set_open` validates magic and format version; errors read
+    `compiled set {path}: ...`.
+  - `expr_set_header` returns the same header JSON from an open set;
+    `expr_set_digest` returns the bare SHA-256 hex digest text (the
+    ruby `Set#digest`); `expr_set_count` returns the file count, or
+    `-1` with the error slot set for an invalid handle (PyO3
+    `count()` raises `RuntimeError` instead).
+  - `expr_set_wire_paths` returns a JSON array in artifact order.
+  - `expr_set_next` returns `{"wire_path","wire"}` in artifact order
+    with `wire` the stored wire parsed back to JSON, or the literal
+    JSON `null` once the cursor has drained (further calls keep
+    returning `null`). `expr_set_hydrate_one(handle, wire_path)` reads
+    one file by wire path without moving the cursor; an unknown path
+    errors. Neither strips `source_end_offset`: the stored wire is
+    returned verbatim.
+  - `read_paths_json` is a JSON object mapping wire path to physical
+    source path. `expr_set_matches_sources` returns the JSON literal
+    `true` / `false` / `null` (null when a wire path is absent from
+    the mapping or mapped to a non-string, matching ruby
+    `Set#matches_sources`).
+  - `jobs_json` for `expr_batch_start` is a JSON array of
+    `[read_path, wire_path]` pairs (the ruby BatchStream jobs array);
+    `workers` 0 selects available parallelism.
+  - `expr_batch_next` returns `{"wire_path","ok":true,"wire"}` for a
+    success (the wire is also retained for `expr_batch_write_set`) or
+    `{"wire_path","ok":false,"error"}` for a failure, in completion
+    order, and the literal JSON `null` when drained.
+  - `expr_batch_write_set` lays the retained successful wires out in
+    job order regardless of completion order (like ruby
+    `BatchStream#write_set`); every retained wire path must appear in
+    `read_paths_json` with a string read path. It returns the header
+    JSON, like `expr_set_write`.
+- Handle safety: set and batch handles share the session-handle pattern
+  — non-zero ids carried as opaque pointers, never dereferenced, in
+  process-global registries behind mutexes. One id counter feeds all
+  handle kinds, so a handle from one registry can never resolve in
+  another (a session handle passed to `expr_set_*` or `expr_batch_*`
+  is rejected as invalid, and vice versa). NULL, stale, wrong-kind and
+  already-freed handles are rejected with the error slot set (or `-1`
+  from `expr_set_count`); freeing NULL or freeing twice is a no-op.
+  Dropping a batch handle drops the outcome receiver, which stops
+  workers from compiling further jobs.
+- Tests: `tests/c_express_abi.rs` (`c_abi_schema_inventory`,
+  `c_abi_format_options_keep_untagged_remarks`, `c_abi_compiled_set`,
+  `c_abi_batch_compile`) and `tests/wasm_surface.rs`
+  (`format_with_options_surface`, `session_state_surface`) pin the
+  success, error and handle-safety paths.
+- parsanol pin bumped `=1.8.40` -> `=1.8.41` (parsanol-rs#1198/#1200):
+  `examples/vm_model_parity` on the SRL 136-file corpus reports
+  `files=136 tree_equal=136/136 model_json_equal=136/136 failures=0`;
+  `tests/incremental_parity` over the same corpus
+  (`INCREMENTAL_EXTRA_CORPUS`, release) reports `136 parsed, 0
+  unparsable, 136 schema edits, 136 files` with the session wire
+  byte-identical to a fresh parse after every edit. `cargo test`,
+  `cargo clippy --all-targets`, `cargo fmt --all --check`,
+  `cargo check --features pyo3`,
+  `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps` and the wasm32
+  `cargo check --lib` are green.
+
 ## parsanol 1.8.40 re-baseline (expressir-rs #292, 2026-12-31)
 
 Pin bumped `=1.8.34` → `=1.8.40` (`Cargo.lock`: parsanol and

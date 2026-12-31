@@ -297,6 +297,18 @@ pub struct IncrementalSession {
     source: String,
 }
 
+/// The outcome of a byte-range edit applied through
+/// [`IncrementalSession::apply_edit_range`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EditOutcome {
+    /// The edited source parsed; the session holds the new tree.
+    Applied,
+    /// The edited source did not parse; the session kept the edited
+    /// source and holds no tree, so the next edit re-seeds from a full
+    /// parse. The payload is the parse error's debug rendering.
+    ParseFailed(String),
+}
+
 /// The session's parse engine: the edit-aware bytecode-VM session when
 /// the VM program compiles (native targets), the incremental walker
 /// otherwise.
@@ -417,6 +429,48 @@ impl IncrementalSession {
         };
         self.source = new_source.to_string();
         outcome
+    }
+
+    /// Applies one byte-range edit — replace the bytes `[start_byte,
+    /// end_byte)` of the session's source with `replacement` — and
+    /// re-parses incrementally.
+    ///
+    /// This is the source-tracking edit the FFI session surfaces (the
+    /// C ABI [`expr_session_apply_edit`](crate::ffi::c_express) and
+    /// the wasm `Session` class) offer, shared so both validate the
+    /// span the same way. A reversed or out-of-range span, or one whose
+    /// ends are not UTF-8 character boundaries, is `Err(message)` and
+    /// leaves the session untouched. A parse failure is
+    /// `Ok(EditOutcome::ParseFailed(message))`: the session keeps the
+    /// edited source and holds no tree, exactly as [`Self::apply_edit`]
+    /// leaves it.
+    pub fn apply_edit_range(
+        &mut self,
+        start_byte: usize,
+        end_byte: usize,
+        replacement: &str,
+    ) -> Result<EditOutcome, String> {
+        if start_byte > end_byte || end_byte > self.source.len() {
+            return Err(format!(
+                "edit range [{start_byte}, {end_byte}) is out of bounds for source length {}",
+                self.source.len()
+            ));
+        }
+        if !self.source.is_char_boundary(start_byte) || !self.source.is_char_boundary(end_byte) {
+            return Err(format!(
+                "edit range [{start_byte}, {end_byte}) is not on UTF-8 character boundaries"
+            ));
+        }
+        let old_length = end_byte - start_byte;
+        let mut new_source =
+            String::with_capacity(self.source.len() - old_length + replacement.len());
+        new_source.push_str(&self.source[..start_byte]);
+        new_source.push_str(replacement);
+        new_source.push_str(&self.source[end_byte..]);
+        match self.apply_edit(start_byte, old_length, replacement.len(), &new_source) {
+            Ok(()) => Ok(EditOutcome::Applied),
+            Err(err) => Ok(EditOutcome::ParseFailed(format!("{err:?}"))),
+        }
     }
 
     /// The parslet-shaped model root of the current tree, if any.

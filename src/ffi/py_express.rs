@@ -83,6 +83,16 @@ fn parse_schema(py: Python<'_>, source: &str) -> PyResult<String> {
     py.detach(|| Out(abi::expr_parse_schema(source.as_ptr())).take())
 }
 
+/// Parses an EXPRESS schema into the compact declaration inventory
+/// JSON (expressir-rs#301): an array of `{"name", "entities":
+/// [{"name", "attributes": [names]}]}` rows — the shape the wasm
+/// `parse_schema` export returns.
+#[pyfunction]
+fn schema_inventory(py: Python<'_>, source: &str) -> PyResult<String> {
+    let source = cstr(source)?;
+    py.detach(|| Out(abi::expr_schema_inventory(source.as_ptr())).take())
+}
+
 /// Attaches tagged + untagged remarks to a wire; returns the attached
 /// wire JSON.
 #[pyfunction]
@@ -108,6 +118,29 @@ fn attach_remarks(
 fn format(py: Python<'_>, wire_json: &str, no_remarks: bool) -> PyResult<String> {
     let wire_json = cstr(wire_json)?;
     py.detach(|| Out(abi::expr_format(wire_json.as_ptr(), flag(no_remarks))).take())
+}
+
+/// Formats a wire with the formatter's full flag pair
+/// (expressir-rs#301): `no_remarks` strips remarks,
+/// `keep_untagged_remarks` keeps the source's untagged remarks in the
+/// plain (`no_remarks`) form — the ruby
+/// `Core.format_model_hash(wire, no_remarks, keep_untagged_remarks)`.
+#[pyfunction]
+fn format_options(
+    py: Python<'_>,
+    wire_json: &str,
+    no_remarks: bool,
+    keep_untagged_remarks: bool,
+) -> PyResult<String> {
+    let wire_json = cstr(wire_json)?;
+    py.detach(|| {
+        Out(abi::expr_format_options(
+            wire_json.as_ptr(),
+            flag(no_remarks),
+            flag(keep_untagged_remarks),
+        ))
+        .take()
+    })
 }
 
 /// Runs the checker over a wire; returns the findings JSON array.
@@ -578,6 +611,242 @@ impl Drop for Session {
     }
 }
 
+/// A C string for an optional argument (None -> NULL, which the C ABI
+/// reads as "engine default" for the identity arguments).
+fn optional_cstr(value: Option<&str>) -> PyResult<Option<CString>> {
+    value.map(cstr).transpose()
+}
+
+fn optional_ptr(value: &Option<CString>) -> *const c_char {
+    value
+        .as_ref()
+        .map_or(std::ptr::null(), |text| text.as_ptr())
+}
+
+/// Writes a compiled-set artifact from JSON entries — the C ABI
+/// `expr_set_write` (the ruby `Core.write_set`). `files_json` is a
+/// JSON array of `{"wire_path", "source_sha", "wire_json"}` objects;
+/// `expressir_version` and `grammar_digest` None select the engine's
+/// own values. Returns the artifact header JSON.
+#[pyfunction(signature = (files_json, out_path, expressir_version = None, grammar_digest = None))]
+fn set_write(
+    py: Python<'_>,
+    files_json: &str,
+    out_path: &str,
+    expressir_version: Option<&str>,
+    grammar_digest: Option<&str>,
+) -> PyResult<String> {
+    let files_json = cstr(files_json)?;
+    let out_path = cstr(out_path)?;
+    let expressir_version = optional_cstr(expressir_version)?;
+    let grammar_digest = optional_cstr(grammar_digest)?;
+    py.detach(|| {
+        Out(abi::expr_set_write(
+            files_json.as_ptr(),
+            out_path.as_ptr(),
+            optional_ptr(&expressir_version),
+            optional_ptr(&grammar_digest),
+        ))
+        .take()
+    })
+}
+
+/// A compiled-set artifact reader (expressir-rs#301): `Set(path)`
+/// opens the artifact written by `set_write` or a `BatchStream`.
+/// `next()` yields the next `{"wire_path", "wire"}` JSON object in
+/// artifact order, or `"null"` at the end; `hydrate_one(wire_path)`
+/// reads one file by wire path; `header()`, `digest()`, `count()`,
+/// `wire_paths()` and `matches_sources(read_paths_json)` mirror the
+/// C ABI `expr_set_*` calls. Released on drop.
+#[pyclass]
+struct Set {
+    handle: usize,
+}
+
+impl Set {
+    fn ptr(&self) -> *mut abi::ExprSet {
+        std::ptr::without_provenance_mut(self.handle)
+    }
+}
+
+#[pymethods]
+impl Set {
+    #[new]
+    fn new(path: &str) -> PyResult<Self> {
+        let path = cstr(path)?;
+        let handle = abi::expr_set_open(path.as_ptr());
+        if handle.is_null() {
+            return Err(PyRuntimeError::new_err(last_error()));
+        }
+        Ok(Self {
+            handle: handle.addr(),
+        })
+    }
+
+    /// The artifact header JSON (`magic`, `format_version`,
+    /// `expressir_version`, `grammar_digest`, `set_digest`, `count`).
+    fn header(&self, py: Python<'_>) -> PyResult<String> {
+        let handle = self.handle;
+        py.detach(move || {
+            let ptr = std::ptr::without_provenance_mut::<abi::ExprSet>(handle);
+            Out(abi::expr_set_header(ptr)).take()
+        })
+    }
+
+    /// The set digest (SHA-256 hex text).
+    fn digest(&self, py: Python<'_>) -> PyResult<String> {
+        let handle = self.handle;
+        py.detach(move || {
+            let ptr = std::ptr::without_provenance_mut::<abi::ExprSet>(handle);
+            Out(abi::expr_set_digest(ptr)).take()
+        })
+    }
+
+    /// The number of compiled files in the set.
+    fn count(&self, py: Python<'_>) -> PyResult<i64> {
+        let handle = self.handle;
+        py.detach(move || {
+            let ptr = std::ptr::without_provenance_mut::<abi::ExprSet>(handle);
+            let count = abi::expr_set_count(ptr);
+            if count < 0 {
+                Err(PyRuntimeError::new_err(last_error()))
+            } else {
+                Ok(count)
+            }
+        })
+    }
+
+    /// The wire paths in artifact order, as a JSON array.
+    fn wire_paths(&self, py: Python<'_>) -> PyResult<String> {
+        let handle = self.handle;
+        py.detach(move || {
+            let ptr = std::ptr::without_provenance_mut::<abi::ExprSet>(handle);
+            Out(abi::expr_set_wire_paths(ptr)).take()
+        })
+    }
+
+    /// `true` / `false` / `null` (JSON) for whether the artifact still
+    /// matches the sources named in the JSON object `read_paths_json`
+    /// (wire path -> physical source path).
+    fn matches_sources(&self, py: Python<'_>, read_paths_json: &str) -> PyResult<String> {
+        let read_paths_json = cstr(read_paths_json)?;
+        let handle = self.handle;
+        py.detach(move || {
+            let ptr = std::ptr::without_provenance_mut::<abi::ExprSet>(handle);
+            Out(abi::expr_set_matches_sources(ptr, read_paths_json.as_ptr())).take()
+        })
+    }
+
+    /// The next file in artifact order as `{"wire_path", "wire"}` JSON
+    /// or `"null"` at the end.
+    fn next(&self, py: Python<'_>) -> PyResult<String> {
+        let handle = self.handle;
+        py.detach(move || {
+            let ptr = std::ptr::without_provenance_mut::<abi::ExprSet>(handle);
+            Out(abi::expr_set_next(ptr)).take()
+        })
+    }
+
+    /// One file addressed by wire path as `{"wire_path", "wire"}` JSON
+    /// (does not move the `next()` cursor).
+    fn hydrate_one(&self, py: Python<'_>, wire_path: &str) -> PyResult<String> {
+        let wire_path = cstr(wire_path)?;
+        let handle = self.handle;
+        py.detach(move || {
+            let ptr = std::ptr::without_provenance_mut::<abi::ExprSet>(handle);
+            Out(abi::expr_set_hydrate_one(ptr, wire_path.as_ptr())).take()
+        })
+    }
+}
+
+impl Drop for Set {
+    fn drop(&mut self) {
+        abi::expr_set_free(self.ptr());
+    }
+}
+
+/// A running batch compile (expressir-rs#301): `BatchStream(jobs_json,
+/// workers=0)` starts it over the JSON array of `[read_path,
+/// wire_path]` pairs (the ruby `Core::BatchStream.start`). `next()`
+/// yields the next outcome JSON in completion order
+/// (`{"wire_path", "ok": true, "wire"}` / `{"wire_path", "ok": false,
+/// "error"}`) or `"null"` once drained; `write_set(...)` writes a
+/// compiled-set artifact from the retained successful wires. Released
+/// on drop (the receiver drops, stopping the workers).
+#[pyclass]
+struct BatchStream {
+    handle: usize,
+}
+
+impl BatchStream {
+    fn ptr(&self) -> *mut abi::ExprBatch {
+        std::ptr::without_provenance_mut(self.handle)
+    }
+}
+
+#[pymethods]
+impl BatchStream {
+    #[new]
+    #[pyo3(signature = (jobs_json, workers = 0))]
+    fn new(jobs_json: &str, workers: usize) -> PyResult<Self> {
+        let jobs_json = cstr(jobs_json)?;
+        let handle = abi::expr_batch_start(jobs_json.as_ptr(), workers);
+        if handle.is_null() {
+            return Err(PyRuntimeError::new_err(last_error()));
+        }
+        Ok(Self {
+            handle: handle.addr(),
+        })
+    }
+
+    /// The next outcome JSON in completion order, or `"null"` once
+    /// the queue has drained.
+    fn next(&self, py: Python<'_>) -> PyResult<String> {
+        let handle = self.handle;
+        py.detach(move || {
+            let ptr = std::ptr::without_provenance_mut::<abi::ExprBatch>(handle);
+            Out(abi::expr_batch_next(ptr)).take()
+        })
+    }
+
+    /// Writes a compiled-set artifact from the retained successful
+    /// wires (job order); `read_paths_json` maps each retained wire
+    /// path to its physical source path. Returns the artifact header
+    /// JSON.
+    #[pyo3(signature = (out_path, read_paths_json, expressir_version = None, grammar_digest = None))]
+    fn write_set(
+        &self,
+        py: Python<'_>,
+        out_path: &str,
+        read_paths_json: &str,
+        expressir_version: Option<&str>,
+        grammar_digest: Option<&str>,
+    ) -> PyResult<String> {
+        let out_path = cstr(out_path)?;
+        let read_paths_json = cstr(read_paths_json)?;
+        let expressir_version = optional_cstr(expressir_version)?;
+        let grammar_digest = optional_cstr(grammar_digest)?;
+        let handle = self.handle;
+        py.detach(move || {
+            let ptr = std::ptr::without_provenance_mut::<abi::ExprBatch>(handle);
+            Out(abi::expr_batch_write_set(
+                ptr,
+                out_path.as_ptr(),
+                read_paths_json.as_ptr(),
+                optional_ptr(&expressir_version),
+                optional_ptr(&grammar_digest),
+            ))
+            .take()
+        })
+    }
+}
+
+impl Drop for BatchStream {
+    fn drop(&mut self) {
+        abi::expr_batch_free(self.ptr());
+    }
+}
+
 /// `expressir._native`: every function is JSON in / JSON out (or text),
 /// raising `RuntimeError` with the engine's message on failure.
 #[pymodule(name = "_native")]
@@ -585,8 +854,10 @@ fn expressir_native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     m.add_function(wrap_pyfunction!(version, m)?)?;
     m.add_function(wrap_pyfunction!(parse_schema, m)?)?;
+    m.add_function(wrap_pyfunction!(schema_inventory, m)?)?;
     m.add_function(wrap_pyfunction!(attach_remarks, m)?)?;
     m.add_function(wrap_pyfunction!(format, m)?)?;
+    m.add_function(wrap_pyfunction!(format_options, m)?)?;
     m.add_function(wrap_pyfunction!(check, m)?)?;
     m.add_function(wrap_pyfunction!(resolve, m)?)?;
     m.add_function(wrap_pyfunction!(parse_population, m)?)?;
@@ -620,6 +891,9 @@ fn expressir_native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(eval_builtin, m)?)?;
     m.add_function(wrap_pyfunction!(schema_compare, m)?)?;
     m.add_function(wrap_pyfunction!(schema_patch, m)?)?;
+    m.add_function(wrap_pyfunction!(set_write, m)?)?;
     m.add_class::<Session>()?;
+    m.add_class::<Set>()?;
+    m.add_class::<BatchStream>()?;
     Ok(())
 }

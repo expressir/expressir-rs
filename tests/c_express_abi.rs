@@ -931,3 +931,643 @@ fn c_abi_incremental_session() {
         "session unparsable source",
     );
 }
+
+#[test]
+fn c_abi_schema_inventory() {
+    let inventory = take(abi::expr_schema_inventory(feed(SCHEMA).as_ptr()));
+    // The C ABI entry is the wasm parse_schema compact inventory.
+    assert_eq!(
+        inventory,
+        expressir::wasm::parse_schema_json(SCHEMA.to_string()).expect("wasm inventory")
+    );
+    let value: serde_json::Value = serde_json::from_str(&inventory).expect("inventory json");
+    assert_eq!(value[0]["name"], "demo", "{inventory}");
+    assert_eq!(value[0]["entities"][0]["name"], "e", "{inventory}");
+    assert_eq!(value[0]["entities"][0]["attributes"][0], "a", "{inventory}");
+
+    expect_error(
+        abi::expr_schema_inventory(std::ptr::null()),
+        "inventory NULL source",
+    );
+    expect_error(
+        abi::expr_schema_inventory(feed("not express at all").as_ptr()),
+        "inventory unparsable source",
+    );
+    assert!(!last_error().is_empty());
+}
+
+#[test]
+fn c_abi_format_options_keep_untagged_remarks() {
+    const SOURCE: &str = "SCHEMA inline_probe;\nUSE FROM other_schema; -- ISO/TS 10303-1001\nENTITY point;\n  x : REAL; -- the abscissa\n  y : REAL;\nEND_ENTITY;\nEND_SCHEMA;\n";
+    let wire = take(abi::expr_parse_schema(feed(SOURCE).as_ptr()));
+    let attached = take(abi::expr_attach_remarks(
+        feed(&wire).as_ptr(),
+        feed(SOURCE).as_ptr(),
+        0,
+    ));
+    let attached_wire: serde_json::Value = serde_json::from_str(&attached).expect("attached wire");
+
+    // no_remarks + keep_untagged_remarks mirrors format_with_keep.
+    let plain = take(abi::expr_format_options(feed(&attached).as_ptr(), 1, 1));
+    assert_eq!(
+        plain,
+        expressir::formatter::format_with_keep(&attached_wire, true, true)
+    );
+    assert!(plain.contains("-- ISO/TS 10303-1001"), "plain: {plain}");
+    assert!(plain.contains("-- the abscissa"), "plain: {plain}");
+
+    let stripped = take(abi::expr_format_options(feed(&attached).as_ptr(), 1, 0));
+    assert_eq!(
+        stripped,
+        expressir::formatter::format_with_keep(&attached_wire, true, false)
+    );
+    assert!(
+        !stripped.contains("-- the abscissa"),
+        "stripped: {stripped}"
+    );
+    // The existing expr_format is the keep_untagged_remarks = false call.
+    assert_eq!(
+        stripped,
+        take(abi::expr_format(feed(&attached).as_ptr(), 1))
+    );
+
+    // With no_remarks off, the keep flag is inert and matches expr_format.
+    let with_remarks = take(abi::expr_format_options(feed(&attached).as_ptr(), 0, 1));
+    assert_eq!(
+        with_remarks,
+        take(abi::expr_format(feed(&attached).as_ptr(), 0))
+    );
+
+    expect_error(
+        abi::expr_format_options(std::ptr::null(), 0, 0),
+        "format options NULL wire",
+    );
+    assert!(
+        last_error().contains("wire_json is NULL"),
+        "{}",
+        last_error()
+    );
+    expect_error(
+        abi::expr_format_options(feed("not json").as_ptr(), 1, 1),
+        "format options malformed wire",
+    );
+    assert!(last_error().contains("wire json"), "{}", last_error());
+}
+
+fn test_dir(tag: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("expressir-c-abi-{tag}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    dir
+}
+
+#[test]
+fn c_abi_compiled_set() {
+    let dir = test_dir("set");
+    let source_a = "SCHEMA alpha;\nENTITY a;\nEND_ENTITY;\nEND_SCHEMA;\n";
+    let source_b = "SCHEMA beta;\nENTITY b;\nEND_ENTITY;\nEND_SCHEMA;\n";
+    let path_a = dir.join("alpha.exp");
+    let path_b = dir.join("beta.exp");
+    std::fs::write(&path_a, source_a).expect("write alpha");
+    std::fs::write(&path_b, source_b).expect("write beta");
+    let path_a_text = path_a.to_string_lossy().into_owned();
+    let path_b_text = path_b.to_string_lossy().into_owned();
+
+    let wire_a = take(abi::expr_parse_schema(feed(source_a).as_ptr()));
+    let wire_b = take(abi::expr_parse_schema(feed(source_b).as_ptr()));
+    let sha_a = expressir::compiled_set::file_sha256(&path_a_text);
+    let sha_b = expressir::compiled_set::file_sha256(&path_b_text);
+    assert!(!sha_a.is_empty() && !sha_b.is_empty());
+
+    let files_json = serde_json::json!([
+        { "wire_path": "alpha.exp", "source_sha": sha_a, "wire_json": wire_a },
+        { "wire_path": "beta.exp", "source_sha": sha_b, "wire_json": wire_b },
+    ])
+    .to_string();
+    let artifact = dir.join("set.exscs");
+    let artifact_text = artifact.to_string_lossy().into_owned();
+
+    let header_json = take(abi::expr_set_write(
+        feed(&files_json).as_ptr(),
+        feed(&artifact_text).as_ptr(),
+        feed("2.5.32-ffi").as_ptr(),
+        feed("grammar-ffi").as_ptr(),
+    ));
+    let header: serde_json::Value = serde_json::from_str(&header_json).expect("header json");
+    assert_eq!(header["magic"], "EXSCS1", "{header_json}");
+    assert_eq!(header["format_version"], 1, "{header_json}");
+    assert_eq!(header["expressir_version"], "2.5.32-ffi", "{header_json}");
+    assert_eq!(header["grammar_digest"], "grammar-ffi", "{header_json}");
+    assert_eq!(header["count"], 2, "{header_json}");
+    let expected_digest = expressir::compiled_set::set_digest(&[
+        ("alpha.exp".to_string(), sha_a),
+        ("beta.exp".to_string(), sha_b),
+    ]);
+    assert_eq!(header["set_digest"], expected_digest, "{header_json}");
+
+    // NULL identity arguments default to the engine's own values.
+    let default_artifact = dir.join("default.exscs");
+    let default_artifact_text = default_artifact.to_string_lossy().into_owned();
+    let default_header = take(abi::expr_set_write(
+        feed(&files_json).as_ptr(),
+        feed(&default_artifact_text).as_ptr(),
+        std::ptr::null(),
+        std::ptr::null(),
+    ));
+    let default_header: serde_json::Value =
+        serde_json::from_str(&default_header).expect("default header json");
+    assert_eq!(default_header["expressir_version"], expressir::VERSION);
+    assert_eq!(
+        default_header["grammar_digest"],
+        expressir::grammar_digest()
+    );
+    assert_eq!(default_header["set_digest"], expected_digest);
+
+    let handle = abi::expr_set_open(feed(&artifact_text).as_ptr());
+    assert!(!handle.is_null(), "set open: {}", last_error());
+
+    let open_header = take(abi::expr_set_header(handle));
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&open_header).unwrap(),
+        header,
+        "open header matches write header"
+    );
+    assert_eq!(take(abi::expr_set_digest(handle)), expected_digest);
+    assert_eq!(abi::expr_set_count(handle), 2);
+    let paths = take(abi::expr_set_wire_paths(handle));
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&paths).unwrap(),
+        serde_json::json!(["alpha.exp", "beta.exp"])
+    );
+
+    // hydrate_one reads one file by wire path without moving the cursor.
+    let one = take(abi::expr_set_hydrate_one(handle, feed("beta.exp").as_ptr()));
+    let one: serde_json::Value = serde_json::from_str(&one).expect("hydrate one json");
+    assert_eq!(one["wire_path"], "beta.exp");
+    assert_eq!(
+        one["wire"],
+        serde_json::from_str::<serde_json::Value>(&wire_b).unwrap()
+    );
+    expect_error(
+        abi::expr_set_hydrate_one(handle, feed("gamma.exp").as_ptr()),
+        "hydrate unknown wire path",
+    );
+    assert!(
+        last_error().contains("not in compiled set"),
+        "{}",
+        last_error()
+    );
+    expect_error(
+        abi::expr_set_hydrate_one(handle, std::ptr::null()),
+        "hydrate NULL wire path",
+    );
+
+    // next walks artifact order and then yields JSON null.
+    for (index, (wire_path, wire)) in [("alpha.exp", &wire_a), ("beta.exp", &wire_b)]
+        .into_iter()
+        .enumerate()
+    {
+        let next = take(abi::expr_set_next(handle));
+        let value: serde_json::Value = serde_json::from_str(&next).expect("next json");
+        assert_eq!(value["wire_path"], wire_path, "index {index}: {next}");
+        assert_eq!(
+            value["wire"],
+            serde_json::from_str::<serde_json::Value>(wire).unwrap(),
+            "index {index}"
+        );
+    }
+    assert_eq!(take(abi::expr_set_next(handle)), "null");
+    assert_eq!(take(abi::expr_set_next(handle)), "null");
+
+    // matches_sources: true over the unchanged sources, false when a
+    // source changes, null when a mapping is missing or non-string.
+    let read_paths = serde_json::json!({
+        "alpha.exp": path_a_text,
+        "beta.exp": path_b_text,
+    })
+    .to_string();
+    let verdict = take(abi::expr_set_matches_sources(
+        handle,
+        feed(&read_paths).as_ptr(),
+    ));
+    assert_eq!(verdict, "true");
+    let loaded = expressir::compiled_set::CompiledSet::read_from(&artifact_text).expect("read set");
+    assert!(loaded
+        .matches_sources(&|wire_path| match wire_path {
+            "alpha.exp" => Some(path_a_text.clone()),
+            "beta.exp" => Some(path_b_text.clone()),
+            _ => None,
+        })
+        .expect("verdict"));
+
+    std::fs::write(&path_a, format!("{source_a}\n(* edited *)\n")).expect("edit alpha");
+    let verdict = take(abi::expr_set_matches_sources(
+        handle,
+        feed(&read_paths).as_ptr(),
+    ));
+    assert_eq!(verdict, "false");
+
+    let partial = serde_json::json!({ "alpha.exp": path_a_text }).to_string();
+    let verdict = take(abi::expr_set_matches_sources(
+        handle,
+        feed(&partial).as_ptr(),
+    ));
+    assert_eq!(verdict, "null");
+    let non_string = serde_json::json!({ "alpha.exp": path_a_text, "beta.exp": 7 }).to_string();
+    let verdict = take(abi::expr_set_matches_sources(
+        handle,
+        feed(&non_string).as_ptr(),
+    ));
+    assert_eq!(verdict, "null");
+    expect_error(
+        abi::expr_set_matches_sources(handle, feed("not json").as_ptr()),
+        "matches malformed json",
+    );
+    expect_error(
+        abi::expr_set_matches_sources(handle, feed("[]").as_ptr()),
+        "matches non-object json",
+    );
+    expect_error(
+        abi::expr_set_matches_sources(handle, std::ptr::null()),
+        "matches NULL paths",
+    );
+    expect_error(
+        abi::expr_set_matches_sources(std::ptr::null_mut(), feed("{}").as_ptr()),
+        "matches NULL handle",
+    );
+
+    // Write-side errors.
+    expect_error(
+        abi::expr_set_write(
+            feed("not json").as_ptr(),
+            feed(&artifact_text).as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+        ),
+        "set write malformed files",
+    );
+    assert!(last_error().contains("files json"), "{}", last_error());
+    expect_error(
+        abi::expr_set_write(
+            feed(r#"[{"wire_path":"a.exp"}]"#).as_ptr(),
+            feed(&artifact_text).as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+        ),
+        "set write entry missing fields",
+    );
+    expect_error(
+        abi::expr_set_write(
+            std::ptr::null(),
+            feed(&artifact_text).as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+        ),
+        "set write NULL files",
+    );
+    expect_error(
+        abi::expr_set_write(
+            feed(&files_json).as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            std::ptr::null(),
+        ),
+        "set write NULL out_path",
+    );
+    let unwritable = dir.join("no-such-dir").join("set.exscs");
+    expect_error(
+        abi::expr_set_write(
+            feed(&files_json).as_ptr(),
+            feed(&unwritable.to_string_lossy()).as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+        ),
+        "set write unwritable path",
+    );
+    assert!(last_error().contains("compiled set"), "{}", last_error());
+
+    // Open-side errors.
+    expect_error(abi::expr_set_open(std::ptr::null()), "set open NULL");
+    let missing_artifact = dir.join("missing.exscs");
+    expect_error(
+        abi::expr_set_open(feed(&missing_artifact.to_string_lossy()).as_ptr()),
+        "set open missing artifact",
+    );
+    assert!(last_error().contains("compiled set"), "{}", last_error());
+    let junk = dir.join("junk.exscs");
+    std::fs::write(&junk, b"not a compiled set").expect("write junk");
+    expect_error(
+        abi::expr_set_open(feed(&junk.to_string_lossy()).as_ptr()),
+        "set open corrupt artifact",
+    );
+
+    // Free is NULL-safe and idempotent; a freed handle is rejected by
+    // every entry (count returns -1), and a session handle is not a
+    // set handle.
+    let session = abi::expr_session_new(feed(SCHEMA).as_ptr());
+    assert!(!session.is_null());
+    assert_eq!(abi::expr_set_count(session.cast()), -1);
+    assert!(last_error().contains("invalid"), "{}", last_error());
+    expect_error(
+        abi::expr_set_next(session.cast()),
+        "session handle as set handle",
+    );
+    abi::expr_session_free(session);
+
+    abi::expr_set_free(handle);
+    abi::expr_set_free(handle);
+    abi::expr_set_free(std::ptr::null_mut());
+    for (ptr, label) in [
+        (abi::expr_set_header(handle), "header"),
+        (abi::expr_set_digest(handle), "digest"),
+        (abi::expr_set_wire_paths(handle), "wire_paths"),
+        (abi::expr_set_next(handle), "next"),
+        (
+            abi::expr_set_hydrate_one(handle, feed("alpha.exp").as_ptr()),
+            "hydrate_one",
+        ),
+        (
+            abi::expr_set_matches_sources(handle, feed("{}").as_ptr()),
+            "matches_sources",
+        ),
+    ] {
+        expect_error(ptr, &format!("freed set handle: {label}"));
+        assert!(last_error().contains("invalid"), "{}", last_error());
+    }
+    assert_eq!(abi::expr_set_count(handle), -1);
+    assert!(last_error().contains("invalid"), "{}", last_error());
+    expect_error(
+        abi::expr_set_header(std::ptr::null_mut()),
+        "NULL set handle",
+    );
+}
+
+#[test]
+fn c_abi_batch_compile() {
+    let dir = test_dir("batch");
+    let source_a = "SCHEMA alpha;\nENTITY a;\nEND_ENTITY;\nEND_SCHEMA;\n";
+    let source_b = "SCHEMA beta;\nENTITY b;\nEND_ENTITY;\nEND_SCHEMA;\n";
+    let path_a = dir.join("alpha.exp");
+    let path_b = dir.join("beta.exp");
+    std::fs::write(&path_a, source_a).expect("write alpha");
+    std::fs::write(&path_b, source_b).expect("write beta");
+    let path_a_text = path_a.to_string_lossy().into_owned();
+    let path_b_text = path_b.to_string_lossy().into_owned();
+
+    // Jobs are listed beta-then-alpha: the artifact must follow job
+    // order regardless of which worker finishes first.
+    let jobs_json =
+        serde_json::json!([[path_b_text, "beta.exp"], [path_a_text, "alpha.exp"],]).to_string();
+    let handle = abi::expr_batch_start(feed(&jobs_json).as_ptr(), 2);
+    assert!(!handle.is_null(), "batch start: {}", last_error());
+
+    let mut seen = std::collections::BTreeMap::new();
+    for _ in 0..8 {
+        let outcome = take(abi::expr_batch_next(handle));
+        if outcome == "null" {
+            break;
+        }
+        let value: serde_json::Value = serde_json::from_str(&outcome).expect("outcome json");
+        assert_eq!(value["ok"], true, "{outcome}");
+        let wire_path = value["wire_path"].as_str().expect("wire_path").to_string();
+        let schema_id = value["wire"]["schemas"][0]["id"]
+            .as_str()
+            .expect("schema id")
+            .to_string();
+        assert_eq!(schema_id, wire_path.trim_end_matches(".exp"), "{outcome}");
+        seen.insert(wire_path, value["wire"].clone());
+    }
+    assert_eq!(
+        seen.keys().map(String::as_str).collect::<Vec<_>>(),
+        ["alpha.exp", "beta.exp"],
+        "both outcomes delivered"
+    );
+    assert_eq!(take(abi::expr_batch_next(handle)), "null");
+
+    // write_set: retained wires in job order, digests from read_paths,
+    // engine defaults for NULL identity arguments.
+    let read_paths = serde_json::json!({
+        "alpha.exp": path_a_text,
+        "beta.exp": path_b_text,
+    })
+    .to_string();
+    let artifact = dir.join("batch.exscs");
+    let artifact_text = artifact.to_string_lossy().into_owned();
+    let header_json = take(abi::expr_batch_write_set(
+        handle,
+        feed(&artifact_text).as_ptr(),
+        feed(&read_paths).as_ptr(),
+        std::ptr::null(),
+        std::ptr::null(),
+    ));
+    let header: serde_json::Value = serde_json::from_str(&header_json).expect("header json");
+    assert_eq!(header["magic"], "EXSCS1", "{header_json}");
+    assert_eq!(header["count"], 2, "{header_json}");
+    assert_eq!(header["expressir_version"], expressir::VERSION);
+    assert_eq!(header["grammar_digest"], expressir::grammar_digest());
+    let expected_digest = expressir::compiled_set::set_digest(&[
+        (
+            "alpha.exp".to_string(),
+            expressir::compiled_set::file_sha256(&path_a_text),
+        ),
+        (
+            "beta.exp".to_string(),
+            expressir::compiled_set::file_sha256(&path_b_text),
+        ),
+    ]);
+    assert_eq!(header["set_digest"], expected_digest, "{header_json}");
+
+    let set_handle = abi::expr_set_open(feed(&artifact_text).as_ptr());
+    assert!(!set_handle.is_null(), "set open: {}", last_error());
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&take(abi::expr_set_wire_paths(set_handle)))
+            .unwrap(),
+        serde_json::json!(["beta.exp", "alpha.exp"]),
+        "artifact order follows job order"
+    );
+    let first = take(abi::expr_set_next(set_handle));
+    let first: serde_json::Value = serde_json::from_str(&first).unwrap();
+    assert_eq!(first["wire_path"], "beta.exp");
+    assert_eq!(first["wire"], seen["beta.exp"]);
+    abi::expr_set_free(set_handle);
+
+    // Failures are delivered as outcomes without stopping the queue;
+    // only successful wires are retained for write_set.
+    let jobs_with_failure = serde_json::json!([
+        ["/nonexistent/missing.exp", "missing.exp"],
+        [path_a_text, "alpha.exp"],
+    ])
+    .to_string();
+    let failing = abi::expr_batch_start(feed(&jobs_with_failure).as_ptr(), 2);
+    assert!(!failing.is_null(), "batch start: {}", last_error());
+    let mut saw_failure = false;
+    let mut saw_success = false;
+    for _ in 0..8 {
+        let outcome = take(abi::expr_batch_next(failing));
+        if outcome == "null" {
+            break;
+        }
+        let value: serde_json::Value = serde_json::from_str(&outcome).expect("outcome json");
+        if value["wire_path"] == "missing.exp" {
+            assert_eq!(value["ok"], false, "{outcome}");
+            assert!(
+                value["error"]
+                    .as_str()
+                    .is_some_and(|error| !error.is_empty()),
+                "{outcome}"
+            );
+            saw_failure = true;
+        } else {
+            assert_eq!(value["ok"], true, "{outcome}");
+            saw_success = true;
+        }
+    }
+    assert!(saw_failure && saw_success, "failure and success outcomes");
+    let only_alpha = serde_json::json!({ "alpha.exp": path_a_text }).to_string();
+    let partial_artifact = dir.join("partial.exscs");
+    let partial_header = take(abi::expr_batch_write_set(
+        failing,
+        feed(&partial_artifact.to_string_lossy()).as_ptr(),
+        feed(&only_alpha).as_ptr(),
+        feed("batch-test").as_ptr(),
+        feed("grammar-test").as_ptr(),
+    ));
+    let partial_header: serde_json::Value =
+        serde_json::from_str(&partial_header).expect("partial header json");
+    assert_eq!(partial_header["count"], 1, "{partial_header}");
+    assert_eq!(partial_header["expressir_version"], "batch-test");
+    assert_eq!(partial_header["grammar_digest"], "grammar-test");
+
+    // A retained wire absent from read_paths is an error.
+    let empty_paths = "{}".to_string();
+    expect_error(
+        abi::expr_batch_write_set(
+            failing,
+            feed(&partial_artifact.to_string_lossy()).as_ptr(),
+            feed(&empty_paths).as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+        ),
+        "batch write_set missing read path",
+    );
+    assert!(
+        last_error().contains("not in read_paths"),
+        "{}",
+        last_error()
+    );
+    expect_error(
+        abi::expr_batch_write_set(
+            failing,
+            std::ptr::null(),
+            feed(&only_alpha).as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+        ),
+        "batch write_set NULL out_path",
+    );
+    expect_error(
+        abi::expr_batch_write_set(
+            failing,
+            feed(&partial_artifact.to_string_lossy()).as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            std::ptr::null(),
+        ),
+        "batch write_set NULL read_paths",
+    );
+    expect_error(
+        abi::expr_batch_write_set(
+            failing,
+            feed(&partial_artifact.to_string_lossy()).as_ptr(),
+            feed("not json").as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+        ),
+        "batch write_set malformed read_paths",
+    );
+
+    // Empty job list drains immediately and writes a zero-file set.
+    let empty_batch = abi::expr_batch_start(feed("[]").as_ptr(), 0);
+    assert!(!empty_batch.is_null(), "empty batch: {}", last_error());
+    assert_eq!(take(abi::expr_batch_next(empty_batch)), "null");
+    let empty_artifact = dir.join("empty.exscs");
+    let empty_header = take(abi::expr_batch_write_set(
+        empty_batch,
+        feed(&empty_artifact.to_string_lossy()).as_ptr(),
+        feed("{}").as_ptr(),
+        std::ptr::null(),
+        std::ptr::null(),
+    ));
+    let empty_header: serde_json::Value =
+        serde_json::from_str(&empty_header).expect("empty header json");
+    assert_eq!(empty_header["count"], 0, "{empty_header}");
+    assert_eq!(
+        empty_header["set_digest"],
+        expressir::compiled_set::set_digest(&[])
+    );
+
+    // Start errors.
+    expect_error(
+        abi::expr_batch_start(std::ptr::null(), 0),
+        "batch start NULL jobs",
+    );
+    expect_error(
+        abi::expr_batch_start(feed("not json").as_ptr(), 0),
+        "batch start malformed jobs",
+    );
+    assert!(last_error().contains("jobs json"), "{}", last_error());
+    expect_error(
+        abi::expr_batch_start(feed(r#"{"a":1}"#).as_ptr(), 0),
+        "batch start non-array jobs",
+    );
+    expect_error(
+        abi::expr_batch_start(feed(r#"[["only-one"]]"#).as_ptr(), 0),
+        "batch start malformed job pair",
+    );
+
+    // Free is NULL-safe and idempotent; freed handles are rejected and
+    // handles are not interchangeable across kinds.
+    let session = abi::expr_session_new(feed(source_a).as_ptr());
+    assert!(!session.is_null());
+    expect_error(
+        abi::expr_batch_next(session.cast()),
+        "session handle as batch handle",
+    );
+    abi::expr_session_free(session);
+    let set_handle = abi::expr_set_open(feed(&artifact_text).as_ptr());
+    assert!(!set_handle.is_null());
+    assert_eq!(abi::expr_set_count(handle.cast()), -1);
+    assert!(last_error().contains("invalid"), "{}", last_error());
+
+    abi::expr_batch_free(handle);
+    abi::expr_batch_free(handle);
+    abi::expr_batch_free(std::ptr::null_mut());
+    expect_error(abi::expr_batch_next(handle), "next on freed batch handle");
+    assert!(last_error().contains("invalid"), "{}", last_error());
+    expect_error(
+        abi::expr_batch_write_set(
+            handle,
+            feed(&artifact_text).as_ptr(),
+            feed(&only_alpha).as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+        ),
+        "write_set on freed batch handle",
+    );
+    expect_error(
+        abi::expr_batch_next(std::ptr::null_mut()),
+        "next NULL batch handle",
+    );
+    expect_error(
+        abi::expr_batch_write_set(
+            std::ptr::null_mut(),
+            feed(&artifact_text).as_ptr(),
+            feed("{}").as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+        ),
+        "write_set NULL batch handle",
+    );
+    abi::expr_batch_free(failing);
+    abi::expr_batch_free(empty_batch);
+    abi::expr_set_free(set_handle);
+}

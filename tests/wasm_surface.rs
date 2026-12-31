@@ -447,3 +447,130 @@ fn schema_compare_patch_surfaces() {
     assert!(wasm::schema_patch_json("not json".to_string(), deltas.clone()).is_err());
     assert!(wasm::schema_patch_json(base, "not json".to_string()).is_err());
 }
+
+#[test]
+fn format_with_options_surface() {
+    const SOURCE: &str = "SCHEMA inline_probe;\nUSE FROM other_schema; -- ISO/TS 10303-1001\nENTITY point;\n  x : REAL; -- the abscissa\nEND_ENTITY;\nEND_SCHEMA;\n";
+    let wire_json = wasm::wire_schema_json(SOURCE.to_string()).expect("wire parse");
+    let attached = wasm::attach_remarks_json(wire_json, SOURCE.to_string(), false).expect("attach");
+    let wire: serde_json::Value = serde_json::from_str(&attached).expect("attached json");
+
+    // The flag pair mirrors formatter::format_with_keep.
+    let plain = wasm::format_with_options_json(attached.clone(), true, true).expect("plain");
+    assert_eq!(
+        plain,
+        expressir::formatter::format_with_keep(&wire, true, true)
+    );
+    assert!(plain.contains("-- ISO/TS 10303-1001"), "plain: {plain}");
+    assert!(plain.contains("-- the abscissa"), "plain: {plain}");
+
+    let stripped = wasm::format_with_options_json(attached.clone(), true, false).expect("stripped");
+    assert_eq!(
+        stripped,
+        expressir::formatter::format_with_keep(&wire, true, false)
+    );
+    assert!(
+        !stripped.contains("-- the abscissa"),
+        "stripped: {stripped}"
+    );
+    assert_ne!(plain, stripped);
+    // The existing format export is the keep_untagged_remarks = false call.
+    assert_eq!(stripped, wasm::format_json(attached.clone(), true).unwrap());
+
+    // With no_remarks off, the keep flag is inert and matches format.
+    let with_remarks = wasm::format_with_options_json(attached.clone(), false, true).unwrap();
+    assert_eq!(with_remarks, wasm::format_json(attached, false).unwrap());
+
+    assert!(wasm::format_with_options_json("not json".to_string(), true, true).is_err());
+}
+
+#[test]
+fn session_state_surface() {
+    const SRC: &str = "SCHEMA demo;\n  ENTITY e;\n    a : STRING;\n  END_ENTITY;\nEND_SCHEMA;\n";
+    let mut session = wasm::SessionState::new(SRC.to_string()).expect("session new");
+    assert_eq!(session.source(), SRC);
+
+    // The initial wire is the wire_schema wire for the source.
+    let wire = session.wire().expect("initial wire");
+    let parse_wire = wasm::wire_schema_json(SRC.to_string()).expect("wire parse");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&wire).unwrap(),
+        serde_json::from_str::<serde_json::Value>(&parse_wire).unwrap()
+    );
+
+    // Insert an attribute before END_ENTITY; the edited wire matches a
+    // fresh parse of the edited source.
+    let insert_at = SRC.find("  END_ENTITY;").unwrap();
+    let result = session
+        .apply_edit(insert_at, insert_at, "  b : INTEGER;\n".to_string())
+        .expect("edit result");
+    let value: serde_json::Value = serde_json::from_str(&result).expect("edit result json");
+    assert_eq!(value["ok"], true, "{result}");
+    let edited = format!("{}  b : INTEGER;\n{}", &SRC[..insert_at], &SRC[insert_at..]);
+    assert_eq!(session.source(), edited);
+    let edited_wire = session.wire().expect("edited wire");
+    let fresh = wasm::wire_schema_json(edited.clone()).expect("fresh wire");
+    let fresh_value: serde_json::Value = serde_json::from_str(&fresh).expect("fresh wire json");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&edited_wire).unwrap(),
+        fresh_value
+    );
+    assert!(edited_wire.contains("\"b\""), "wire: {edited_wire}");
+
+    // A broken edit reports ok=false with the error, and the session
+    // holds no tree until a repair re-seeds from a full parse.
+    let semi = edited.rfind(';').unwrap();
+    let broken = session
+        .apply_edit(semi, semi + 1, String::new())
+        .expect("broken edit result");
+    let value: serde_json::Value = serde_json::from_str(&broken).expect("broken result json");
+    assert_eq!(value["ok"], false, "{broken}");
+    assert!(
+        value["error"]
+            .as_str()
+            .is_some_and(|error| !error.is_empty()),
+        "{broken}"
+    );
+    let error = session.wire().expect_err("failed edit leaves no tree");
+    assert!(error.contains("no tree"), "{error}");
+
+    let repaired = session
+        .apply_edit(semi, semi, ";".to_string())
+        .expect("repaired edit result");
+    let value: serde_json::Value = serde_json::from_str(&repaired).expect("repaired result json");
+    assert_eq!(value["ok"], true, "{repaired}");
+    let repaired_wire = session.wire().expect("repaired wire");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&repaired_wire).unwrap(),
+        fresh_value
+    );
+
+    // Shape errors leave the session untouched.
+    let before = session.source().to_string();
+    let error = session
+        .apply_edit(0, 99_999, "x".to_string())
+        .expect_err("out-of-bounds edit");
+    assert!(error.contains("out of bounds"), "{error}");
+    let error = session
+        .apply_edit(4, 2, "x".to_string())
+        .expect_err("reversed range edit");
+    assert!(error.contains("out of bounds"), "{error}");
+    assert_eq!(session.source(), before);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&session.wire().unwrap()).unwrap(),
+        fresh_value
+    );
+
+    // A span that splits a UTF-8 character is rejected, not sliced.
+    let multibyte = "SCHEMA demo;\n-- Příliš\nEND_SCHEMA;\n";
+    let mut mb_session = wasm::SessionState::new(multibyte.to_string()).expect("multibyte session");
+    let split = multibyte.find('ř').unwrap() + 1;
+    let error = mb_session
+        .apply_edit(split, split + 1, "x".to_string())
+        .expect_err("mid-character span");
+    assert!(error.contains("UTF-8"), "{error}");
+    assert_eq!(mb_session.source(), multibyte);
+
+    // New rejects unparsable sources.
+    assert!(wasm::SessionState::new("not express at all".to_string()).is_err());
+}

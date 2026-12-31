@@ -152,6 +152,26 @@ pub fn format_json(wire_json: String, no_remarks: bool) -> Result<String, String
     Ok(crate::formatter::format(&wire, no_remarks))
 }
 
+/// Formats a wire with the formatter's full flag pair
+/// (expressir-rs#301): `no_remarks` strips remarks,
+/// `keep_untagged_remarks` keeps the source's untagged remarks in the
+/// plain (`no_remarks`) form — the ruby
+/// `Core.format_model_hash(wire, no_remarks, keep_untagged_remarks)`.
+/// [`format_json`] is the `keep_untagged_remarks = false` call.
+pub fn format_with_options_json(
+    wire_json: String,
+    no_remarks: bool,
+    keep_untagged_remarks: bool,
+) -> Result<String, String> {
+    let wire: serde_json::Value =
+        serde_json::from_str(&wire_json).map_err(|e| format!("wire json: {e}"))?;
+    Ok(crate::formatter::format_with_keep(
+        &wire,
+        no_remarks,
+        keep_untagged_remarks,
+    ))
+}
+
 /// Runs the checker over a wire; `dialect` is optional. Returns the
 /// findings as a JSON array.
 pub fn check_json(wire_json: String, dialect: Option<String>) -> Result<String, String> {
@@ -365,6 +385,72 @@ pub fn schema_patch_json(base_json: String, deltas_json: String) -> Result<Strin
     crate::schema_compare::patch_json(&base_json, &deltas_json)
 }
 
+/// An incremental parse session over one EXPRESS source — the engine
+/// half of the wasm `Session` class (expressir-rs#301), shared so the
+/// browser surface's behavior is pinned natively in
+/// `tests/wasm_surface.rs`. On wasm32 the session runs the incremental
+/// walker: the bytecode VM traps there (expressir-rs#279), so
+/// [`crate::IncrementalSession`] falls back to
+/// `parsanol::IncrementalParser`.
+///
+/// `apply_edit` replaces the byte span `[start_byte, end_byte)` of the
+/// session's own source with `replacement` and re-parses
+/// incrementally, returning a result JSON object: `{"ok":true}` when
+/// the edited source parses, `{"ok":false,"error":"..."}` when it does
+/// not (the session keeps the edited source and its next edit
+/// re-seeds from a full parse). An out-of-range span, a reversed span,
+/// or a span whose ends are not UTF-8 character boundaries is `Err`.
+/// `wire` returns the model wire JSON of the current tree, or `Err`
+/// when the session holds no tree (its last edit failed to parse).
+pub struct SessionState {
+    session: crate::IncrementalSession,
+}
+
+impl SessionState {
+    /// Opens a session over `source`.
+    pub fn new(source: String) -> Result<Self, String> {
+        crate::IncrementalSession::new(&source)
+            .map(|session| Self { session })
+            .map_err(|e| format!("{e:?}"))
+    }
+
+    /// The text the session's tree currently reflects.
+    pub fn source(&self) -> &str {
+        self.session.source()
+    }
+
+    /// Replaces `[start_byte, end_byte)` with `replacement` and
+    /// re-parses incrementally; returns the result JSON.
+    pub fn apply_edit(
+        &mut self,
+        start_byte: usize,
+        end_byte: usize,
+        replacement: String,
+    ) -> Result<String, String> {
+        let result = match self
+            .session
+            .apply_edit_range(start_byte, end_byte, &replacement)?
+        {
+            crate::EditOutcome::Applied => serde_json::json!({ "ok": true }),
+            crate::EditOutcome::ParseFailed(error) => {
+                serde_json::json!({ "ok": false, "error": error })
+            }
+        };
+        serde_json::to_string(&result).map_err(|e| format!("serialize: {e}"))
+    }
+
+    /// The current model wire JSON (path `source.exp`), or an error
+    /// when the session holds no tree.
+    pub fn wire(&self) -> Result<String, String> {
+        match self.session.to_model_json("source.exp") {
+            Ok(value) => serde_json::to_string(&value).map_err(|e| format!("serialize: {e}")),
+            Err(crate::model_json::ModelJsonError::MissingNode) => {
+                Err("session has no tree (the last edit failed to parse)".to_string())
+            }
+        }
+    }
+}
+
 #[cfg(target_arch = "wasm32")]
 mod bindings {
     use wasm_bindgen::prelude::wasm_bindgen;
@@ -454,6 +540,15 @@ mod bindings {
     #[wasm_bindgen]
     pub fn format(wire_json: String, no_remarks: bool) -> Result<String, String> {
         super::format_json(wire_json, no_remarks)
+    }
+
+    #[wasm_bindgen]
+    pub fn format_with_options(
+        wire_json: String,
+        no_remarks: bool,
+        keep_untagged_remarks: bool,
+    ) -> Result<String, String> {
+        super::format_with_options_json(wire_json, no_remarks, keep_untagged_remarks)
     }
 
     #[wasm_bindgen]
@@ -589,6 +684,40 @@ mod bindings {
     #[wasm_bindgen]
     pub fn schema_patch(base_json: String, deltas_json: String) -> Result<String, String> {
         super::schema_patch_json(base_json, deltas_json)
+    }
+
+    /// An incremental parse session over one EXPRESS source
+    /// (expressir-rs#301). `new Session(source)` parses the source
+    /// (throws on an unparsable source); `apply_edit(start_byte,
+    /// end_byte, replacement)` replaces the byte span and returns the
+    /// result JSON (`{"ok":true}` / `{"ok":false,"error":"..."}`);
+    /// `wire()` returns the current model wire JSON (`source.exp`).
+    /// Release it with the generated `free()` (Rust drops the session
+    /// state; wasm32 runs the incremental walker).
+    #[wasm_bindgen]
+    pub struct Session {
+        inner: super::SessionState,
+    }
+
+    #[wasm_bindgen]
+    impl Session {
+        #[wasm_bindgen(constructor)]
+        pub fn new(source: String) -> Result<Session, String> {
+            super::SessionState::new(source).map(|inner| Session { inner })
+        }
+
+        pub fn apply_edit(
+            &mut self,
+            start_byte: usize,
+            end_byte: usize,
+            replacement: String,
+        ) -> Result<String, String> {
+            self.inner.apply_edit(start_byte, end_byte, replacement)
+        }
+
+        pub fn wire(&self) -> Result<String, String> {
+            self.inner.wire()
+        }
     }
 }
 

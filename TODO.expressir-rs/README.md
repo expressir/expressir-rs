@@ -503,3 +503,34 @@ What changed (expressir-rs):
 - `examples/incr_ab_probe.rs` was scratch (not committed);
   `examples/incremental_bench.rs` is unchanged and now exercises the
   VM session.
+
+## #302 remark attachment: linear span-scope map (2026-12-31)
+
+The tagged attacher's source-text fallback
+(`find_span_scope_by_source_text`) re-scanned every source line per
+remark; annotated schemas whose `(*"tag" ... *)` blocks trail
+END_SCHEMA are outside every scope-map entry and every indexed span,
+so each remark rescanned the whole file (quadratic: 492 remarks ×
+~3,799 lines, two lowercased Strings per line and kind). Replaced
+with a one-pass `span_scope_map(source)` (successor-list fill, built
+lazily once on first fallback use) and an allocation-free
+`contains_ignore_ascii_case` search.
+
+Measured on `geometric_model_schema_annotated.exp` (185 KiB, 492
+tagged + 13 untagged remarks; process CPU, best-of-5, shared host):
+
+| stage | before | after |
+|---|---|---|
+| scan | 0.4 ms | 0.4 ms |
+| index | 0.5 ms | 0.5 ms |
+| attach_tagged | 540.9 ms | **9.7 ms (55.8×)** |
+| attach_untagged | 3.1 ms | 3.1 ms |
+| attach (tagged+untagged) | 559.7 ms | **13.8 ms** |
+| full attached parse | 635.9 ms | **80.7 ms (7.9×)** |
+
+Wire parity: the attached wire is byte-identical before/after on the
+annotated fixture (default and `--annotations`: sha256 `8d577471…`,
+918,090 B) and over the SRL 136-file corpus (all 136 hashes equal).
+Tests: `span_scope_map_matches_the_single_query_probe` (oracle = the
+old one-line-at-a-time scan), seeded-span and ASCII-search tests;
+`examples/attach_probe.rs` added for the stage split.

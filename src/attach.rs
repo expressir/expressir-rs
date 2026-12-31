@@ -18,6 +18,26 @@ pub enum ScopeKind {
     Type,
 }
 
+/// ASCII case-insensitive substring test: `needle` is an ASCII keyword, so
+/// a byte-wise match cannot land inside a multi-byte UTF-8 sequence. Same
+/// answer as `haystack.to_ascii_lowercase().contains(&needle.to_ascii_lowercase())`
+/// without the two String allocations.
+fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
+    let hay = haystack.as_bytes();
+    let needle = needle.as_bytes();
+    let Some((&first, rest)) = needle.split_first() else {
+        return true;
+    };
+    let lower = first.to_ascii_lowercase();
+    let upper = first.to_ascii_uppercase();
+    hay.iter().enumerate().any(|(i, &b)| {
+        (b == lower || b == upper)
+            && hay
+                .get(i + 1..i + needle.len())
+                .is_some_and(|tail| tail.eq_ignore_ascii_case(rest))
+    })
+}
+
 impl ScopeKind {
     fn open_matches(line: &str) -> Option<(ScopeKind, String)> {
         // ^\s*(SCHEMA|FUNCTION|PROCEDURE|RULE|ENTITY|TYPE)\s+(\w+) —
@@ -86,8 +106,7 @@ impl ScopeKind {
     /// The Ruby close patterns are unanchored substring matches
     /// (`/END_SCHEMA/i.match?(line)`).
     fn close_matches(line: &str, kind: ScopeKind) -> bool {
-        let kw = Self::close_keyword(kind);
-        line.to_ascii_lowercase().contains(&kw.to_ascii_lowercase())
+        contains_ignore_ascii_case(line, Self::close_keyword(kind))
     }
 }
 
@@ -140,34 +159,69 @@ pub fn containing_scope_name(map: &[Option<String>], line: usize) -> Option<&str
 /// scan forward, track open spans, and when a matching END closes a span
 /// that contains `line`, return its kind and name.
 pub fn find_span_scope_by_source_text(source: &str, line: usize) -> Option<(ScopeKind, String)> {
+    span_scope_map(source).into_iter().nth(line).flatten()
+}
+
+/// `find_span_scope_by_source_text` for every line in one pass: entry
+/// `line` is the single-line probe's answer for that line (entry 0 keeps
+/// the probe's seeded open spans at line 0). The tagged attacher asks once
+/// per remark; re-running the scan per remark was quadratic on annotated
+/// schemas, whose `(*"tag" ... *)` blocks trail END_SCHEMA — outside every
+/// scope-map entry and every indexed span — so each of the 492 remarks
+/// rescanned all 3,799 lines, allocating two lowercased Strings per line
+/// and kind.
+fn span_scope_map(source: &str) -> Vec<Option<(ScopeKind, String)>> {
     const TRACKED: [ScopeKind; 3] = [ScopeKind::Entity, ScopeKind::Type, ScopeKind::Rule];
-    let mut spans: Vec<Option<(ScopeKind, String, usize)>> = TRACKED
-        .iter()
-        .map(|kind| Some((*kind, String::new(), 0usize)))
-        .collect();
-
-    for (idx, raw) in source.lines().enumerate() {
+    let lines: Vec<&str> = source.lines().collect();
+    let mut answers: Vec<Option<(ScopeKind, String)>> = vec![None; lines.len() + 1];
+    // Successor list over the unfilled answers, so a span covering many
+    // lines fills each line once.
+    let mut next: Vec<usize> = (0..=lines.len() + 1).collect();
+    fn find(next: &mut [usize], mut i: usize) -> usize {
+        let mut root = i;
+        while next[root] != root {
+            root = next[root];
+        }
+        while next[i] != root {
+            let step = next[i];
+            next[i] = root;
+            i = step;
+        }
+        root
+    }
+    // The probe seeds every tracked kind open at line 0 with an empty name.
+    let mut spans: [Option<(String, usize)>; 3] = [
+        Some((String::new(), 0)),
+        Some((String::new(), 0)),
+        Some((String::new(), 0)),
+    ];
+    for (idx, raw) in lines.iter().enumerate() {
         let line_num = idx + 1;
+        let trimmed = raw.trim_start();
         for (i, kind) in TRACKED.iter().enumerate() {
-            let kw = ScopeKind::close_keyword(*kind)
-                .strip_prefix("END_")
-                .unwrap();
-            let lower = raw.to_ascii_lowercase();
-            let starts = lower.trim_start().starts_with(&kw.to_ascii_lowercase());
-            let ends = lower.contains(&ScopeKind::close_keyword(*kind).to_ascii_lowercase());
-
+            let end_kw = ScopeKind::close_keyword(*kind);
+            let kw = end_kw.strip_prefix("END_").unwrap();
+            let starts = trimmed.len() >= kw.len()
+                && trimmed.as_bytes()[..kw.len()].eq_ignore_ascii_case(kw.as_bytes());
+            let ends = contains_ignore_ascii_case(raw, end_kw);
             let state = spans[i].take();
             if starts {
-                let name = raw.trim_start()[kw.len()..]
+                let name = trimmed[kw.len()..]
                     .trim_start()
                     .chars()
                     .take_while(|c| c.is_alphanumeric() || *c == '_')
                     .collect::<String>();
-                spans[i] = Some((*kind, name, line_num));
+                spans[i] = Some((name, line_num));
             } else if ends {
-                if let Some((_, name, start)) = state {
-                    if line >= start && line <= line_num {
-                        return Some((*kind, name));
+                if let Some((name, start)) = state {
+                    // The probe returns at this line for every queried line
+                    // the closed span covers (`start <= line <= line_num`),
+                    // unless an earlier END already answered it.
+                    let mut slot = find(&mut next, start.min(line_num));
+                    while slot <= line_num {
+                        answers[slot] = Some((*kind, name.clone()));
+                        next[slot] = slot + 1;
+                        slot = find(&mut next, slot);
                     }
                 }
                 spans[i] = None;
@@ -176,8 +230,7 @@ pub fn find_span_scope_by_source_text(source: &str, line: usize) -> Option<(Scop
             }
         }
     }
-
-    None
+    answers
 }
 
 /// Informal-proposition tag check (`/^\s*IP\d+$/` on the Ruby side —
@@ -344,6 +397,114 @@ mod tests {
             find_span_scope_by_source_text(source, 2),
             Some((ScopeKind::Entity, "a".to_string()))
         );
+    }
+
+    /// The one-line-at-a-time scan the batch table replaces (the oracle).
+    fn span_scope_probe(source: &str, line: usize) -> Option<(ScopeKind, String)> {
+        const TRACKED: [ScopeKind; 3] = [ScopeKind::Entity, ScopeKind::Type, ScopeKind::Rule];
+        let mut spans: Vec<Option<(ScopeKind, String, usize)>> = TRACKED
+            .iter()
+            .map(|kind| Some((*kind, String::new(), 0usize)))
+            .collect();
+        for (idx, raw) in source.lines().enumerate() {
+            let line_num = idx + 1;
+            for (i, kind) in TRACKED.iter().enumerate() {
+                let kw = ScopeKind::close_keyword(*kind)
+                    .strip_prefix("END_")
+                    .unwrap();
+                let lower = raw.to_ascii_lowercase();
+                let starts = lower.trim_start().starts_with(&kw.to_ascii_lowercase());
+                let ends = lower.contains(&ScopeKind::close_keyword(*kind).to_ascii_lowercase());
+                let state = spans[i].take();
+                if starts {
+                    let name = raw.trim_start()[kw.len()..]
+                        .trim_start()
+                        .chars()
+                        .take_while(|c| c.is_alphanumeric() || *c == '_')
+                        .collect::<String>();
+                    spans[i] = Some((*kind, name, line_num));
+                } else if ends {
+                    if let Some((_, name, start)) = state {
+                        if line >= start && line <= line_num {
+                            return Some((*kind, name));
+                        }
+                    }
+                    spans[i] = None;
+                } else {
+                    spans[i] = state;
+                }
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn span_scope_map_matches_the_single_query_probe() {
+        let sources = [
+            "ENTITY a;\nTYPE t;\nEND_TYPE;\nEND_ENTITY;\n",
+            "SCHEMA s;\nRULE r;\nEND_RULE;\nEND_SCHEMA;\n",
+            "END_TYPE;\n",
+            "ENTITY e;\nEND_ENTITY; -- END_RULE in a remark\n",
+            "  entity Mixed_Case;\n  end_entity;\n",
+            "ENTITY outer;\nEND_ENTITY;\n-- after\n",
+            "ENTITY a;\nEND_TYPE;\nEND_ENTITY;\nEND_RULE;\n",
+            "ENTITY e;\nEND_ENTITY;",
+        ];
+        for source in sources {
+            let map = span_scope_map(source);
+            let lines = source.lines().count();
+            assert_eq!(map.len(), lines + 1, "{source:?}");
+            for line in 0..=lines + 1 {
+                let expected = span_scope_probe(source, line);
+                assert_eq!(
+                    find_span_scope_by_source_text(source, line),
+                    expected,
+                    "{source:?} line {line}"
+                );
+                if line < map.len() {
+                    assert_eq!(map[line], expected, "{source:?} line {line}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn span_scope_map_keeps_the_seeded_open_spans() {
+        // The Ruby probe seeds each tracked kind open at line 0 with an
+        // empty name: a stray END before any opener answers with its kind
+        // and an empty name.
+        assert_eq!(
+            find_span_scope_by_source_text("END_TYPE;\n", 1),
+            Some((ScopeKind::Type, String::new()))
+        );
+        assert_eq!(find_span_scope_by_source_text("END_TYPE;\n", 2), None);
+    }
+
+    #[test]
+    fn ascii_case_insensitive_search_matches_lowercased_contains() {
+        let hays = [
+            "END_ENTITY",
+            "x end_entity y",
+            "End_Entity;",
+            "end_entity",
+            "END_ENTITIES",
+            "end entity",
+            "END_ENTİTY",
+            "énd_entity",
+            "",
+            "_",
+        ];
+        let needles = ["end_entity", "END_TYPE", "end_rule", "_", "", "END_"];
+        for hay in hays {
+            for needle in needles {
+                assert_eq!(
+                    contains_ignore_ascii_case(hay, needle),
+                    hay.to_ascii_lowercase()
+                        .contains(&needle.to_ascii_lowercase()),
+                    "{hay:?} {needle:?}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -1277,6 +1438,7 @@ pub fn attach_tagged_remarks(root: &mut Value, source: &str, annotations: bool) 
     // after END_SCHEMA can still sit inside the previous construct's
     // newline-aware span.
     let position_index = WireIndex::build(root, source);
+    let mut span_scope: Option<Vec<Option<(ScopeKind, String)>>> = None;
     let mut attached_spans: Vec<usize> = Vec::new();
 
     for remark in tagged {
@@ -1314,10 +1476,12 @@ pub fn attach_tagged_remarks(root: &mut Value, source: &str, annotations: bool) 
             }
         }
         // Source-text fallback when both lookups missed (IP tags on
-        // types/entities declared on a previous line).
+        // types/entities declared on a previous line). The per-line
+        // answers are built once on first use.
         if scope_ptr.is_none() {
-            if let Some((_, name)) = find_span_scope_by_source_text(source, remark.line) {
-                scope_ptr = scope_node_pointer(root, &name);
+            let scope_spans = span_scope.get_or_insert_with(|| span_scope_map(source));
+            if let Some((_, name)) = scope_spans.get(remark.line).and_then(Option::as_ref) {
+                scope_ptr = scope_node_pointer(root, name);
             }
         }
 

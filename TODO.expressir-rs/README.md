@@ -295,3 +295,101 @@ from the parse wire; a native caller with a missing file still
 errors. Tests: `tests/c_express_abi.rs::writer_and_lsp_entries` and
 `tests/wasm_surface.rs::concat_schema_falls_back_to_the_wire_carried_source`.
 The Python/TypeScript wrapper updates follow from this surface.
+
+## parsanol 1.8.40 re-baseline (expressir-rs #292, 2026-12-31)
+
+Pin bumped `=1.8.34` → `=1.8.40` (`Cargo.lock`: parsanol and
+parsanol-derive 1.8.40). Same 136-file SRL corpus / 9,131,341 B /
+`examples/corpus_bench`, arm64-darwin, shared loaded host, load avg
+72–137, best-of-3 process CPU, interleaved baseline-vs-new pairs: the
+baseline binary is built from origin/main `4201289` (parsanol 1.8.34)
+in a scratch archive, the new binary from this branch, arm order
+alternated per pair.
+
+| stage | #1009 (1.8.34, prior) | 1.8.34 baseline (interleaved) | 1.8.40 (interleaved) |
+|---|---|---|---|
+| raw parse (VM) | 2.31–2.52 s | 2.46–2.53 s (avg 2.49) | 3.03–3.28 s (avg 3.13) |
+| normalize (`to_parslet_compatible`) | 0.52–0.67 s | 0.42–0.60 s (median 0.56) | 0.37–0.59 s (median 0.57) |
+| extract (`model_json`) | ~0.15–0.19 s | 0.17–0.48 s (noise; median 0.19) | 0.21–0.32 s (median 0.26) |
+| **full pipeline** (`model_json_string`) | **3.12–3.37 s** | **3.24–3.41 s (avg 3.32)** | **3.66–4.01 s (avg 3.81)** |
+
+Pairwise cumulative CPU (raw_vm / parse_normalize / model_json /
+model_json_string): baseline 2.53/2.95/3.43/3.41, 2.49/3.09/3.26/3.30,
+2.46/3.02/3.21/3.24 vs 1.8.40 3.08/3.45/3.77/3.66, 3.28/3.85/4.06/4.01,
+3.03/3.61/3.87/3.77. Raw VM parse is **+~25%** CPU (2.46–2.53 →
+3.03–3.28 s), full pipeline **+~14%** (3.24–3.41 → 3.66–4.01 s);
+normalize is unchanged (~0.56 s) and extract is at the noise floor.
+
+`examples/parse_stage_probe` (1.8.40, best-of-3, load avg 100–112):
+arena 0.006 s, `vm_direct` 3.108 s, `parse_with_vm` 3.070 s,
+`normalize_delta` 0.587 s (rounds 0.694/0.544/0.485), `parsed_tree`
+3.657 s, `upstream_norm_total` 3.558 s — i.e. parsanol 1.8.40's own
+rewritten normalize is now slightly faster (~0.37–0.49 s) than
+expressir's (~0.49–0.69 s); left as is for now (candidate follow-up).
+
+Arena memory (`parse_stage_probe --stats`, largest file
+`mathematical_functions_schema`, 637,453 B):
+
+| | 1.8.34 | 1.8.40 |
+|---|---|---|
+| array slots | 4,322,872 (cap 5,099,624) | 2,986,924 (cap 2,986,924) |
+| hash slots | 376,075 | 293,752 |
+| `memory_usage` | 97.69 MB | 26.25 MB |
+
+**3.7× less arena memory** (packed 8-byte pool slots, canonical empty
+tagged arrays, 4-slots/byte seed — capacity == live, no growth step).
+The cost is the packed decode: that is where the raw-parse CPU delta
+comes from. The 1.8.34 findings this resolves: `for_input` now seeds
+at 4 entries/byte; `shrink_to_fit`, `hash_key_index_at`,
+`hash_pair_indexed_at`, `store_hash_indexed_key`, `store_hash_indexed`
+exist upstream.
+
+Incremental session — adopted the edit-aware bytecode-VM session
+(`VmSession` + `NormalizeCache`, parsanol 1.8.40) in
+`IncrementalSession` on native targets:
+
+- `examples/incr_ab_probe` (scratch A/B, same corpus, best-of-3 CPU,
+  load 75–125): full parse+wire 3.795 s; session open+wire walker
+  (old) 14.609 s → VM session (new) 4.669 s (**3.1×**); edit+wire
+  walker 16.108 s → VM **0.257 s** (**62.6×** old; 14.75× faster than
+  the full parse). The EXPRESS VM program is reusable
+  (`is_reusable() == true`, no lookbehind/word-boundary/LR-run/host
+  callbacks), so edits reuse the memo and normalize cache.
+- `examples/incremental_bench` (final, load 100–112): full + wire
+  3.57 s; session open + wire 4.31 s (session mode stores every
+  success with `read_hi` and skips the adaptive memo gate, so a cold
+  open is ~20% over the plain parse); edit + wire **0.28 s** (13× the
+  full parse).
+- Parity: `tests/incremental_parity` release over the SRL corpus —
+  136 parsed, 136 schema edits, session wire byte-identical to a
+  fresh parse after every edit; `examples/vm_model_parity` 136/136
+  `tree_equal` and `model_json_equal`.
+
+What changed (expressir-rs):
+
+- `Cargo.toml` / `Cargo.lock`: parsanol `=1.8.40` (parsanol-derive
+  1.8.40).
+- `src/lib.rs`: `vm_program()` lifted to a module fn (shared by
+  `ParsedTree` and the session); `IncrementalSession` now holds a
+  `SessionBackend` — `Vm(VmSession)` on native (parse → `normalize`
+  with the incremental `NormalizeCache`; edit → `parse_with_edit` +
+  `normalize`), `Walker(IncrementalParser)` as the fallback when the
+  VM program does not compile and on wasm32 (the VM still traps there,
+  expressir-rs#279; the wasm32 gate is unchanged).
+- `src/normalize.rs`: keys carried as their interned pool index
+  (`hash_key_index_at` / `hash_pair_indexed_at`), single-key wraps
+  stored with `store_hash_indexed_key`, key comparisons by index —
+  no key-text interning per wrap.
+- `src/walk.rs`: `hash_get` reads keys through `hash_key_index_at`.
+- **1.8.40 trap found**: the borrowed raw accessors (`hash_item`,
+  `array_item`, `hash_values`) now build a lazy whole-pool `legacy`
+  view (`OnceLock<Box<[AstNode]>>`) that every pool write drops
+  (`touch()`). Any pass interleaving them with stores goes quadratic —
+  normalize's first 1.8.40 run measured **241 s CPU** for the corpus
+  before switching to the indexed accessors (0.57 s after). Reported
+  upstream-worthy; expressir no longer calls them. The remaining
+  CPU cost is the packed pool decode: a plain-parse heavy workload
+  pays ~25% raw parse CPU for ~3.7× less arena memory.
+- `examples/incr_ab_probe.rs` was scratch (not committed);
+  `examples/incremental_bench.rs` is unchanged and now exercises the
+  VM session.

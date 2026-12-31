@@ -1,5 +1,5 @@
-//! Allocation-lean drop-in for parsanol 1.8.34's
-//! `to_parslet_compatible` normalization.
+//! Allocation-lean drop-in for parsanol's `to_parslet_compatible`
+//! normalization.
 //!
 //! `ParsedTree::parse` normalizes the raw bytecode-VM / packrat tree
 //! into the parslet-shaped tree the walk layers consume (single-key
@@ -13,14 +13,19 @@
 //! a `String` per token it never joins, and allocates a `HashMap` per
 //! sequence node.
 //!
-//! This module is a line-for-line port of `parsanol-1.8.34`'s
+//! This module is a line-for-line port of parsanol-1.8.34's
 //! `portable::parslet_transform` semantics over the arena's borrowed
-//! accessors (`array_item_at` / `array_iter_at`, `hash_item_at` /
-//! `hash_item`): same shapes, same outputs, same arena write order —
-//! only the intermediate allocations change. The version is pinned
-//! (`parsanol = "=1.8.34"` in Cargo.toml); the unit tests below and the
-//! `vm_model_parity` example gate content equality against the upstream
-//! function itself.
+//! accessors (`array_item_at`, `hash_item_at`): same shapes, same
+//! outputs, same arena write order — only the intermediate allocations
+//! change. On parsanol 1.8.40 the key identity is its interned pool
+//! index (`hash_key_index_at` / `hash_pair_indexed_at`) and single-key
+//! wraps are stored with `store_hash_indexed_key` — no key-text
+//! interning per wrap. The borrowed `hash_item` view is never used: the
+//! engine builds it lazily across the whole hash pool and drops it by
+//! every pool write, so interleaving it with the stores below made
+//! normalize quadratic. The version is pinned (`parsanol = "=1.8.40"`
+//! in Cargo.toml); the unit tests below and the `vm_model_parity`
+//! example gate content equality against the upstream function itself.
 
 use parsanol::portable::{AstArena, AstNode};
 
@@ -98,19 +103,25 @@ fn is_empty_string_node(node: &AstNode, arena: &AstArena) -> bool {
     }
 }
 
-/// Single-pair hash carrying `key`.
-fn is_hash_with_key(node: &AstNode, key: &str, arena: &AstArena) -> bool {
+/// Single-pair hash carrying the interned key `key_index`.
+///
+/// Works on the interned key's pool index through `hash_key_index_at`
+/// (parsanol 1.8.40): equal key text implies equal index, and the
+/// borrowed `hash_item` view — which the engine builds lazily across
+/// the whole hash pool and drops on every pool write — is never
+/// touched (interleaving it with the stores below was quadratic).
+fn is_hash_with_key(node: &AstNode, key_index: u32, arena: &AstArena) -> bool {
     if let AstNode::Hash { pool_index, length } = node {
         if *length == 1 {
-            return arena.hash_item(*pool_index as usize, 0).0 == key;
+            return arena.hash_key_index_at(*pool_index as usize, 0) == key_index;
         }
     }
     false
 }
 
-/// Every element of an array node is a single-key hash carrying `key`
-/// (an empty array is not).
-fn array_all_hash_with_key(node: &AstNode, key: &str, arena: &AstArena) -> bool {
+/// Every element of an array node is a single-key hash carrying the
+/// interned key `key_index` (an empty array is not).
+fn array_all_hash_with_key(node: &AstNode, key_index: u32, arena: &AstArena) -> bool {
     let AstNode::Array { pool_index, length } = node else {
         return false;
     };
@@ -121,7 +132,7 @@ fn array_all_hash_with_key(node: &AstNode, key: &str, arena: &AstArena) -> bool 
     let start = *pool_index as usize;
     (0..len).all(|i| {
         let item = arena.array_item_at(start, i);
-        is_hash_with_key(&item, key, arena)
+        is_hash_with_key(&item, key_index, arena)
     })
 }
 
@@ -352,13 +363,14 @@ impl<'a> Transform<'a> {
         }
     }
 
-    /// Transform a single-key hash: the key is kept on the stack across
-    /// the recursive value transform (the common case; keys are short
-    /// camelCase rule names).
-    fn transform_single_key_hash(&mut self, key: &str, value: &AstNode) -> AstNode {
+    /// Transform a single-key hash: the key is carried as its interned
+    /// pool index across the recursive value transform (the common
+    /// case; keys are short camelCase rule names) and re-stored with
+    /// `store_hash_indexed_key` — no key-text interning per wrap.
+    fn transform_single_key_hash(&mut self, key_index: u32, value: &AstNode) -> AstNode {
         let raw_tag = array_tag(value, self.arena);
         if matches!(raw_tag, Some(Tag::Maybe)) && raw_value_is_absent_maybe(value, self.arena) {
-            return wrap_with_key(key, AstNode::Nil, self.arena);
+            return wrap_with_key(key_index, AstNode::Nil, self.arena);
         }
         let transformed = self.transform(value, true);
 
@@ -369,20 +381,20 @@ impl<'a> Transform<'a> {
         let is_empty_repetition = matches!(value, AstNode::Array { length: 0, .. });
         let is_repetition = is_tagged_repetition
             || is_empty_repetition
-            || raw_array_is_repetition(value, key, self.arena)
-            || array_all_hash_with_key(&transformed, key, self.arena);
+            || raw_array_is_repetition(value, key_index, self.arena)
+            || array_all_hash_with_key(&transformed, key_index, self.arena);
 
         if is_repetition {
-            self.transform_repetition_value(key, &transformed)
+            self.transform_repetition_value(key_index, &transformed)
         } else if matches!(&transformed, AstNode::Array { .. }) {
-            self.transform_array_value(key, transformed)
+            self.transform_array_value(key_index, transformed)
         } else {
-            wrap_with_key(key, transformed, self.arena)
+            wrap_with_key(key_index, transformed, self.arena)
         }
     }
 
     /// Port of the Ruby transformer's transform_repetition_value.
-    fn transform_repetition_value(&mut self, key: &str, transformed: &AstNode) -> AstNode {
+    fn transform_repetition_value(&mut self, key_index: u32, transformed: &AstNode) -> AstNode {
         let result = match transformed {
             AstNode::Array { pool_index, length } => {
                 let len = *length as usize;
@@ -397,7 +409,7 @@ impl<'a> Transform<'a> {
                     let mut rewrapped: Vec<AstNode> = Vec::with_capacity(len);
                     for i in 0..len {
                         let item = self.arena.array_item_at(start, i);
-                        rewrapped.push(wrap_with_key(key, item, self.arena));
+                        rewrapped.push(wrap_with_key(key_index, item, self.arena));
                     }
                     store_array_node(&rewrapped, self.arena)
                 }
@@ -405,18 +417,18 @@ impl<'a> Transform<'a> {
             other if is_empty_string_node(other, self.arena) => store_array_node(&[], self.arena),
             other => other.clone(),
         };
-        wrap_with_key(key, result, self.arena)
+        wrap_with_key(key_index, result, self.arena)
     }
 
     /// Port of the Ruby transformer's transform_array_value (non-repetition
     /// arrays): empty arrays become an empty string, anything else is kept.
-    fn transform_array_value(&mut self, key: &str, transformed: AstNode) -> AstNode {
+    fn transform_array_value(&mut self, key_index: u32, transformed: AstNode) -> AstNode {
         let value = if matches!(&transformed, AstNode::Array { length: 0, .. }) {
             self.arena.intern_string("")
         } else {
             transformed
         };
-        wrap_with_key(key, value, self.arena)
+        wrap_with_key(key_index, value, self.arena)
     }
 
     fn transform_multi_key_hash(&mut self, pool_index: usize, length: usize) -> AstNode {
@@ -518,9 +530,8 @@ impl<'a> Transform<'a> {
                 let start = *pool_index as usize;
                 let len = *length as usize;
                 if len == 1 {
-                    let (key_ref, value) = self.arena.hash_item_at(start, 0);
-                    let key = StackText::new(key_ref);
-                    self.transform_single_key_hash(key.as_str(), &value)
+                    let (key_index, value) = self.arena.hash_pair_indexed_at(start, 0);
+                    self.transform_single_key_hash(key_index, &value)
                 } else {
                     self.transform_multi_key_hash(start, len)
                 }
@@ -531,8 +542,9 @@ impl<'a> Transform<'a> {
 }
 
 /// Raw array value: after dropping its tag items, every remaining item
-/// is a single-key hash carrying `key`, and at least one remains.
-fn raw_array_is_repetition(value: &AstNode, key: &str, arena: &AstArena) -> bool {
+/// is a single-key hash carrying the interned key `key_index`, and at
+/// least one remains.
+fn raw_array_is_repetition(value: &AstNode, key_index: u32, arena: &AstArena) -> bool {
     let AstNode::Array { pool_index, length } = value else {
         return false;
     };
@@ -543,7 +555,7 @@ fn raw_array_is_repetition(value: &AstNode, key: &str, arena: &AstArena) -> bool
         if is_tag_node(&item, arena) {
             continue;
         }
-        if !is_hash_with_key(&item, key, arena) {
+        if !is_hash_with_key(&item, key_index, arena) {
             return false;
         }
         count += 1;
@@ -551,8 +563,11 @@ fn raw_array_is_repetition(value: &AstNode, key: &str, arena: &AstArena) -> bool
     count > 0
 }
 
-fn wrap_with_key(key: &str, value: AstNode, arena: &mut AstArena) -> AstNode {
-    let (pool_idx, len) = arena.store_hash(&[(key, value)]);
+/// Re-wrap `value` under the already-interned key `key_index` — the
+/// new hash's key is stored by pool index (`store_hash_indexed_key`),
+/// skipping the per-wrap key interning lookup.
+fn wrap_with_key(key_index: u32, value: AstNode, arena: &mut AstArena) -> AstNode {
+    let (pool_idx, len) = arena.store_hash_indexed_key(key_index, value);
     AstNode::Hash {
         pool_index: pool_idx,
         length: len,
@@ -703,21 +718,23 @@ fn flatten_sequence(items: &[AstNode], arena: &mut AstArena, input: &str) -> Ast
 }
 
 /// Any key appears more than once across the sibling hashes (a hash's
-/// own pair count included). Key texts are interned, so comparing the
-/// borrowed text is comparing the key identity. The common sequences
-/// carry only a handful of keys and are checked on a stack array
-/// (no allocation); longer lists spill to one `Vec` + sort instead of
-/// the upstream per-node `HashMap` with its SipHash keys.
+/// own pair count included). Keys are interned, so their pool indexes
+/// compare the key identity without touching the key text (or the
+/// borrowed `hash_item` view, which parsanol 1.8.40 rebuilds on every
+/// pool write). The common sequences carry only a handful of keys and
+/// are checked on a stack array (no allocation); longer lists spill to
+/// one `Vec` + sort instead of the upstream per-node `HashMap` with its
+/// SipHash keys.
 fn has_repeated_key(items: &[AstNode], arena: &AstArena) -> bool {
     const INLINE: usize = 16;
-    let mut inline: [&str; INLINE] = [""; INLINE];
+    let mut inline: [u32; INLINE] = [0; INLINE];
     let mut inline_len = 0usize;
-    let mut spill: Vec<&str> = Vec::new();
+    let mut spill: Vec<u32> = Vec::new();
     for item in items {
         if let AstNode::Hash { pool_index, length } = item {
             let start = *pool_index as usize;
             for i in 0..*length as usize {
-                let key = arena.hash_item(start, i).0;
+                let key = arena.hash_key_index_at(start, i);
                 if spill.is_empty() {
                     if inline_len < INLINE {
                         if inline[..inline_len].contains(&key) {
@@ -741,11 +758,12 @@ fn has_repeated_key(items: &[AstNode], arena: &AstArena) -> bool {
     spill.windows(2).any(|pair| pair[0] == pair[1])
 }
 
-/// The single key of a single-key hash node, if it has exactly one.
-fn get_single_key<'a>(node: &AstNode, arena: &'a AstArena) -> Option<&'a str> {
+/// The interned key index of a single-key hash node, if it has exactly
+/// one pair.
+fn get_single_key(node: &AstNode, arena: &AstArena) -> Option<u32> {
     if let AstNode::Hash { pool_index, length } = node {
         if *length == 1 {
-            return Some(arena.hash_item(*pool_index as usize, 0).0);
+            return Some(arena.hash_key_index_at(*pool_index as usize, 0));
         }
     }
     None

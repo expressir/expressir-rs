@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Other
+
+- Linear span-scope map for the tagged remark fallback (rs#302) by @[object]
+
 ### Added
 
 - Schema inventory, format options, wasm Session, compiled-set/batch handles by @[object]

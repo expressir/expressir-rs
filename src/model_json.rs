@@ -20,6 +20,7 @@
 mod data_types;
 mod declarations;
 mod expressions;
+pub mod splice;
 mod statements;
 
 use serde_json::{Map, Value};
@@ -48,6 +49,19 @@ pub fn model_json(arena: &AstArena, root: &AstNode, path: &str) -> Result<Value,
     // (expressir#655): the Ruby builder resets its per-thread counter at
     // build start, so the wire numbers match lane for lane.
     declarations::reset_declaration_group_counter();
+    let mut emitter = declarations::ValueEmitter::new();
+    root_json_with(arena, root, path, &mut emitter)
+}
+
+/// Build the ExpFile wire value with an explicit declaration emitter
+/// (the plain [`model_json`] uses the `Value`-building emitter; the
+/// incremental splice plugs in a marker emitter).
+pub(crate) fn root_json_with<E: declarations::WireEmitter>(
+    arena: &AstArena,
+    root: &AstNode,
+    path: &str,
+    emitter: &mut E,
+) -> Result<Value, ModelJsonError> {
     let mut schemas = Vec::new();
 
     let syntax = hash_get(arena, root, "syntax");
@@ -55,7 +69,7 @@ pub fn model_json(arena: &AstArena, root: &AstNode, path: &str) -> Result<Value,
         if let Some(schema_decls) = hash_get(arena, syntax, "schemaDecl") {
             for wrapped in list_items(arena, &schema_decls) {
                 if let Some(inner) = hash_get(arena, &wrapped, "schemaDecl") {
-                    schemas.push(schema_json(arena, &inner, path)?);
+                    schemas.push(schema_json_with(arena, &inner, path, emitter)?);
                 }
             }
         }
@@ -69,12 +83,17 @@ pub fn model_json(arena: &AstArena, root: &AstNode, path: &str) -> Result<Value,
     root_map.insert("schemas".into(), Value::Array(schemas));
     let mut root_value = Value::Object(root_map);
     if let Some(syntax) = &syntax {
-        attach_offset(arena, syntax, &mut root_value);
+        attach_offset_with(arena, syntax, &mut root_value, emitter.source_sink());
     }
     Ok(root_value)
 }
 
-fn schema_json(arena: &AstArena, decl: &AstNode, path: &str) -> Result<Value, ModelJsonError> {
+pub(crate) fn schema_json_with<E: declarations::WireEmitter>(
+    arena: &AstArena,
+    decl: &AstNode,
+    path: &str,
+    emitter: &mut E,
+) -> Result<Value, ModelJsonError> {
     let id = rule_id_str(arena, hash_get(arena, decl, "schemaId").as_ref());
 
     let mut map = node(CLASS_SCHEMA);
@@ -105,7 +124,7 @@ fn schema_json(arena: &AstArena, decl: &AstNode, path: &str) -> Result<Value, Mo
             declarations::constants_json(arena, body),
         );
         let mut decls = declarations::Declarations::default();
-        declarations::schema_declarations(arena, body, &mut decls);
+        declarations::schema_declarations_with(arena, body, &mut decls, emitter);
         declarations::apply(&mut map, &mut decls);
         // The source-order ids (#711); function, procedure and rule
         // heads record theirs in `fill_algorithm`.
@@ -117,7 +136,7 @@ fn schema_json(arena: &AstArena, decl: &AstNode, path: &str) -> Result<Value, Mo
     }
 
     let mut v = Value::Object(map);
-    attach_offset(arena, decl, &mut v);
+    attach_offset_with(arena, decl, &mut v, emitter.source_sink());
     Ok(v)
 }
 
@@ -230,11 +249,39 @@ pub(crate) fn unwrap_child(arena: &AstArena, w: &AstNode, wrapper: &str) -> AstN
     hash_get(arena, w, wrapper).unwrap_or_else(|| w.clone())
 }
 
+/// Where [`attach_offset_with`] sends the `source` field's value: the
+/// plain walk inserts the input slice as a JSON string; the incremental
+/// splice inserts a placeholder and emits the escaped slice from its
+/// cross-edit template.
+pub(crate) trait SourceSink {
+    /// The JSON value for the `source` field spanning `input[start..stop]`.
+    fn source(&mut self, input: &str, start: usize, stop: usize) -> Value;
+}
+
+/// The plain sink: the input slice as a JSON string.
+pub(crate) struct PlainSource;
+
+impl SourceSink for PlainSource {
+    fn source(&mut self, input: &str, start: usize, stop: usize) -> Value {
+        Value::String(input[start..stop].to_string())
+    }
+}
+
 /// Mirror of Builder#attach_source_info: stamp the subtree's first
 /// input-slice offset onto an emitted node (overwriting any inner
 /// stamp, exactly like the Ruby outermost attach), plus the last
 /// slice's end — the byte span the remark attacher's line ranges need.
 pub(crate) fn attach_offset(arena: &AstArena, subtree: &AstNode, value: &mut Value) {
+    attach_offset_with(arena, subtree, value, &mut PlainSource);
+}
+
+/// [`attach_offset`] with an explicit source sink.
+pub(crate) fn attach_offset_with<S: SourceSink + ?Sized>(
+    arena: &AstArena,
+    subtree: &AstNode,
+    value: &mut Value,
+    sink: &mut S,
+) {
     let Value::Object(map) = value else { return };
     let first = crate::walk::first_slice_offset(arena, subtree, 0);
     if let Some(offset) = first {
@@ -252,10 +299,7 @@ pub(crate) fn attach_offset(arena: &AstArena, subtree: &AstNode, value: &mut Val
         let offset = first.unwrap_or(0);
         let (start, stop) = (offset as usize, end as usize);
         if stop <= input.len() && start <= stop {
-            map.insert(
-                "source".into(),
-                Value::String(input[start..stop].to_string()),
-            );
+            map.insert("source".into(), sink.source(input, start, stop));
             map.insert("source_length".into(), Value::from(stop - start));
         }
     }

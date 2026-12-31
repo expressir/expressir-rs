@@ -48,6 +48,7 @@ pub mod xsd;
 pub use extract::extract_file;
 pub use model::*;
 pub use model_json::model_json;
+pub use model_json::splice::{ModelJsonSplice, SpliceStats};
 
 use std::sync::OnceLock;
 

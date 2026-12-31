@@ -30,6 +30,19 @@ pub fn reset_declaration_group_counter() {
     DECLARATION_GROUP_COUNTER.with(|c| c.set(0));
 }
 
+/// The current declaration-group counter (parsanol-rs#1212): the
+/// incremental splice records the value at each declaration's start so
+/// a cached fragment is reused only when its numbering context matches.
+pub(crate) fn declaration_group_counter() -> u64 {
+    DECLARATION_GROUP_COUNTER.with(|c| c.get())
+}
+
+/// Set the declaration-group counter (the splice restores the cached
+/// fragment's numbering when it skips a declaration's builder).
+pub(crate) fn set_declaration_group_counter(v: u64) {
+    DECLARATION_GROUP_COUNTER.with(|c| c.set(v));
+}
+
 fn next_declaration_group(ids_len: usize) -> Option<u64> {
     if ids_len <= 1 {
         return None;
@@ -90,9 +103,100 @@ pub(crate) fn apply(map: &mut Map<String, Value>, decls: &mut Declarations) {
     put_list(map, "procedures", std::mem::take(&mut decls.procedures));
 }
 
+/// What one schema-body declaration contributes to the wire: its bucket
+/// element and (when the declaration carries an id) the
+/// `declaration_order` entry.
+pub(crate) struct DeclSlot {
+    pub(crate) value: Value,
+    pub(crate) id: Option<String>,
+}
+
+/// Wire emission backend: the plain `model_json` walk builds `Value`
+/// trees; the incremental splice (`model_json::splice`) returns
+/// placeholder markers and builds only the declarations that changed.
+pub(crate) trait WireEmitter {
+    /// Emit the wire element for one schema-body declaration of kind
+    /// `key` at `value` (outer attach_offset applied). `None` for keys
+    /// the wire does not emit as declarations (`constantDecl`).
+    fn emit_declaration(
+        &mut self,
+        arena: &AstArena,
+        key: &str,
+        value: &AstNode,
+    ) -> Option<DeclSlot>;
+    /// Sink for the `source` field on schema-level attach_offset calls.
+    fn source_sink(&mut self) -> &mut dyn super::SourceSink;
+}
+
+/// The plain emitter: builds the full `Value` tree exactly like the
+/// pre-splice `model_json`.
+pub(crate) struct ValueEmitter {
+    source: super::PlainSource,
+}
+
+impl ValueEmitter {
+    pub(crate) fn new() -> Self {
+        Self {
+            source: super::PlainSource,
+        }
+    }
+}
+
+impl WireEmitter for ValueEmitter {
+    fn emit_declaration(
+        &mut self,
+        arena: &AstArena,
+        key: &str,
+        value: &AstNode,
+    ) -> Option<DeclSlot> {
+        let mut built = build_declaration(arena, key, value)?;
+        attach_offset(arena, value, &mut built);
+        let id = built.get("id").and_then(Value::as_str).map(str::to_string);
+        Some(DeclSlot { value: built, id })
+    }
+
+    fn source_sink(&mut self) -> &mut dyn super::SourceSink {
+        &mut self.source
+    }
+}
+
+/// Whether `key` names a schema-body declaration the wire emits as a
+/// declaration (the six buckets `apply` writes).
+pub(crate) fn is_declaration_key(key: &str) -> bool {
+    matches!(
+        key,
+        "entityDecl"
+            | "typeDecl"
+            | "functionDecl"
+            | "procedureDecl"
+            | "ruleDecl"
+            | "subtypeConstraintDecl"
+    )
+}
+
+/// Build one schema-body declaration's wire node (the outer
+/// attach_offset is the caller's). `None` for keys the wire does not
+/// emit as declarations.
+pub(crate) fn build_declaration(arena: &AstArena, key: &str, value: &AstNode) -> Option<Value> {
+    match key {
+        "entityDecl" => Some(entity_json(arena, value)),
+        "typeDecl" => Some(type_decl_json(arena, value)),
+        "functionDecl" => Some(function_json(arena, value)),
+        "procedureDecl" => Some(procedure_json(arena, value)),
+        "ruleDecl" => Some(rule_json(arena, value)),
+        "subtypeConstraintDecl" => Some(subtype_constraint_decl_json(arena, value)),
+        _ => None,
+    }
+}
+
 /// schemaBody → interfaceSpecification / constantDecl /
 /// schemaBodyDeclaration dispatch.
-pub(crate) fn schema_declarations(arena: &AstArena, body: &AstNode, decls: &mut Declarations) {
+pub(crate) fn schema_declarations_with<E: WireEmitter>(
+    arena: &AstArena,
+    body: &AstNode,
+    decls: &mut Declarations,
+    emitter: &mut E,
+) {
     let Some(list) = hash_get(arena, body, "schemaBodyDeclaration") else {
         return;
     };
@@ -103,37 +207,31 @@ pub(crate) fn schema_declarations(arena: &AstArena, body: &AstNode, decls: &mut 
         // ruleDecl sits directly under the wrapper; the rest nest one
         // level deeper under "declaration".
         let declaration = hash_get(arena, &outer, "declaration").unwrap_or_else(|| outer.clone());
-        dispatch_declaration(arena, &declaration, decls);
+        dispatch_declaration(arena, &declaration, decls, emitter);
     }
 }
 
-fn dispatch_declaration(arena: &AstArena, declaration: &AstNode, decls: &mut Declarations) {
+fn dispatch_declaration<E: WireEmitter>(
+    arena: &AstArena,
+    declaration: &AstNode,
+    decls: &mut Declarations,
+    emitter: &mut E,
+) {
     for (key, value) in hash_iter(arena, declaration) {
-        let mut built = match key {
-            "entityDecl" => Some(entity_json(arena, &value)),
-            "typeDecl" => Some(type_decl_json(arena, &value)),
-            "functionDecl" => Some(function_json(arena, &value)),
-            "procedureDecl" => Some(procedure_json(arena, &value)),
-            "ruleDecl" => Some(rule_json(arena, &value)),
-            "subtypeConstraintDecl" => Some(subtype_constraint_decl_json(arena, &value)),
-            _ => None,
+        let Some(slot) = emitter.emit_declaration(arena, key, &value) else {
+            continue;
         };
-        if let Some(v) = built.as_mut() {
-            attach_offset(arena, &value, v);
-            if let Some(id) = v.get("id").and_then(Value::as_str) {
-                decls.order.push(Value::String(id.to_string()));
-            }
-            match key {
-                "entityDecl" => decls.entities.push(built.take().expect("built")),
-                "typeDecl" => decls.types.push(built.take().expect("built")),
-                "functionDecl" => decls.functions.push(built.take().expect("built")),
-                "procedureDecl" => decls.procedures.push(built.take().expect("built")),
-                "ruleDecl" => decls.rules.push(built.take().expect("built")),
-                "subtypeConstraintDecl" => {
-                    decls.subtype_constraints.push(built.take().expect("built"))
-                }
-                _ => {}
-            }
+        if let Some(id) = slot.id {
+            decls.order.push(Value::String(id));
+        }
+        match key {
+            "entityDecl" => decls.entities.push(slot.value),
+            "typeDecl" => decls.types.push(slot.value),
+            "functionDecl" => decls.functions.push(slot.value),
+            "procedureDecl" => decls.procedures.push(slot.value),
+            "ruleDecl" => decls.rules.push(slot.value),
+            "subtypeConstraintDecl" => decls.subtype_constraints.push(slot.value),
+            _ => {}
         }
     }
 }
@@ -317,8 +415,9 @@ fn algorithm_head_json(arena: &AstArena, head: Option<AstNode>) -> AlgorithmHead
         variables: Vec::new(),
     };
     let Some(head) = head else { return out };
+    let mut emitter = ValueEmitter::new();
     for declaration in children_of(arena, &head, "declaration") {
-        dispatch_declaration(arena, &declaration, &mut out.decls);
+        dispatch_declaration(arena, &declaration, &mut out.decls, &mut emitter);
     }
     if let Some(cd) = hash_get(arena, &head, "constantDecl") {
         out.constants = constant_body_json(arena, &cd);

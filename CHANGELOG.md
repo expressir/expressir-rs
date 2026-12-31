@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- C ABI header, Dockerfile, Homebrew formula, docs (rs#314) by @[object]
+
 ### Other
 
 - Pin wasm-pack v0.15.2 for the TS vendor build by @[object]

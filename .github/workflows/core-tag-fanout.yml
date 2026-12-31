@@ -251,6 +251,13 @@ jobs:
       - name: Install wasm-pack (expressir-ts)
         if: matrix.repo == 'expressir-ts' && steps.plan.outputs.skip != 'true'
         uses: jetli/wasm-pack-action@v0.4.0
+        with:
+          # Pin the version: the action's "latest" lookup intermittently
+          # resolves to wasm-pack v0.9.1, whose bundled binaryen rejects
+          # multi-table wasm (the wasm-bindgen Session class exports a
+          # second table: "Only 1 table definition allowed in MVP") even
+          # though the v2.5.33 run resolved v0.15.2 and built fine.
+          version: v0.15.2
 
       - name: Install Node (expressir-ts)
         if: matrix.repo == 'expressir-ts' && steps.plan.outputs.skip != 'true'

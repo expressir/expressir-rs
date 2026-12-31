@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Other
 
+- Release v2.5.34 by @[object]
+- Linear span-scope map for the tagged remark fallback (rs#302) by @[object]
+
+### Other
+
 - Linear span-scope map for the tagged remark fallback (rs#302) by @[object]
 
 ### Added

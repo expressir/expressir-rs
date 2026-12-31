@@ -693,7 +693,9 @@ mod bindings {
     /// result JSON (`{"ok":true}` / `{"ok":false,"error":"..."}`);
     /// `wire()` returns the current model wire JSON (`source.exp`).
     /// Release it with the generated `free()` (Rust drops the session
-    /// state; wasm32 runs the incremental walker).
+    /// state; wasm32 re-parses the full source per edit through the
+    /// walker, since parsanol's incremental cache compaction needs a
+    /// monotonic clock absent on wasm32-unknown-unknown).
     #[wasm_bindgen]
     pub struct Session {
         inner: super::SessionState,

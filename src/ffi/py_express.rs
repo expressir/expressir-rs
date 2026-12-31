@@ -334,6 +334,250 @@ fn lsp_rename_edits(py: Python<'_>, source: &str, path: &str) -> PyResult<String
     py.detach(|| Out(abi::expr_lsp_rename_edits(source.as_ptr(), path.as_ptr())).take())
 }
 
+/// Scans a source for remarks; returns the remark-unit rows JSON.
+#[pyfunction]
+fn scan_remarks(py: Python<'_>, source: &str, annotations: bool) -> PyResult<String> {
+    let source = cstr(source)?;
+    py.detach(|| Out(abi::expr_scan_remarks(source.as_ptr(), flag(annotations))).take())
+}
+
+/// Parses a clause 9 uos document against a schema wire; returns the
+/// population gate encoding as JSON.
+#[pyfunction]
+fn uos_parse(py: Python<'_>, xml: &str, schema_json: &str) -> PyResult<String> {
+    let (xml, schema_json) = (cstr(xml)?, cstr(schema_json)?);
+    py.detach(|| Out(abi::expr_uos_parse(xml.as_ptr(), schema_json.as_ptr())).take())
+}
+
+/// Parses an iso_10303_28 envelope; returns the express elements and
+/// per-uos populations as JSON.
+#[pyfunction]
+fn document_parse(py: Python<'_>, xml: &str) -> PyResult<String> {
+    let xml = cstr(xml)?;
+    py.detach(|| Out(abi::expr_document_parse(xml.as_ptr())).take())
+}
+
+/// Renders a schema wire as a JSON Schema 2020-12 document.
+#[pyfunction]
+fn json_schema(py: Python<'_>, schema_json: &str) -> PyResult<String> {
+    let schema_json = cstr(schema_json)?;
+    py.detach(|| Out(abi::expr_json_schema(schema_json.as_ptr())).take())
+}
+
+/// Renders a schema wire as OWL 2 Turtle; `base_iri` None selects the
+/// default IRI.
+#[pyfunction(signature = (schema_json, base_iri = None))]
+fn owl(py: Python<'_>, schema_json: &str, base_iri: Option<&str>) -> PyResult<String> {
+    let schema_json = cstr(schema_json)?;
+    let base_iri = base_iri.map(cstr).transpose()?;
+    py.detach(|| {
+        let base_iri = base_iri
+            .as_ref()
+            .map_or(std::ptr::null(), |iri| iri.as_ptr());
+        Out(abi::expr_owl(schema_json.as_ptr(), base_iri)).take()
+    })
+}
+
+/// Renders the interface dependency GraphViz DOT text over a
+/// repository wire; `options_json` None selects the ruby defaults.
+#[pyfunction(signature = (repository_json, root_schema, options_json = None))]
+fn interface_dot(
+    py: Python<'_>,
+    repository_json: &str,
+    root_schema: i32,
+    options_json: Option<&str>,
+) -> PyResult<String> {
+    let repository_json = cstr(repository_json)?;
+    let options_json = options_json.map(cstr).transpose()?;
+    py.detach(|| {
+        let options_json = options_json
+            .as_ref()
+            .map_or(std::ptr::null(), |options| options.as_ptr());
+        Out(abi::expr_interface_dot(
+            repository_json.as_ptr(),
+            root_schema,
+            options_json,
+        ))
+        .take()
+    })
+}
+
+/// Evaluates one expression wire against a JSON variable map.
+#[pyfunction]
+fn eval_expression(
+    py: Python<'_>,
+    expression_json: &str,
+    variables_json: &str,
+) -> PyResult<String> {
+    let (expression_json, variables_json) = (cstr(expression_json)?, cstr(variables_json)?);
+    py.detach(|| {
+        Out(abi::expr_eval_expression(
+            expression_json.as_ptr(),
+            variables_json.as_ptr(),
+        ))
+        .take()
+    })
+}
+
+/// Calls a schema function (or the builtin table) by name.
+#[pyfunction]
+fn eval_call(
+    py: Python<'_>,
+    schema_json: &str,
+    name: &str,
+    arguments_json: &str,
+) -> PyResult<String> {
+    let (schema_json, name, arguments_json) =
+        (cstr(schema_json)?, cstr(name)?, cstr(arguments_json)?);
+    py.detach(|| {
+        Out(abi::expr_eval_call(
+            schema_json.as_ptr(),
+            name.as_ptr(),
+            arguments_json.as_ptr(),
+        ))
+        .take()
+    })
+}
+
+/// Checks a population's WHERE rules against a schema wire.
+#[pyfunction]
+fn eval_rules_check(py: Python<'_>, schema_json: &str, population_json: &str) -> PyResult<String> {
+    let (schema_json, population_json) = (cstr(schema_json)?, cstr(population_json)?);
+    py.detach(|| {
+        Out(abi::expr_eval_rules_check(
+            schema_json.as_ptr(),
+            population_json.as_ptr(),
+        ))
+        .take()
+    })
+}
+
+/// Checks a population at population scale (WHERE + UNIQUE + global).
+#[pyfunction]
+fn eval_population_check(
+    py: Python<'_>,
+    schema_json: &str,
+    population_json: &str,
+) -> PyResult<String> {
+    let (schema_json, population_json) = (cstr(schema_json)?, cstr(population_json)?);
+    py.detach(|| {
+        Out(abi::expr_eval_population_check(
+            schema_json.as_ptr(),
+            population_json.as_ptr(),
+        ))
+        .take()
+    })
+}
+
+/// Calls one builtin by name over JSON arguments.
+#[pyfunction]
+fn eval_builtin(py: Python<'_>, name: &str, arguments_json: &str) -> PyResult<String> {
+    let (name, arguments_json) = (cstr(name)?, cstr(arguments_json)?);
+    py.detach(|| {
+        Out(abi::expr_eval_builtin(
+            name.as_ptr(),
+            arguments_json.as_ptr(),
+        ))
+        .take()
+    })
+}
+
+/// Compares two schema wires; returns the delta sequence JSON.
+#[pyfunction]
+fn schema_compare(py: Python<'_>, base_json: &str, revised_json: &str) -> PyResult<String> {
+    let (base_json, revised_json) = (cstr(base_json)?, cstr(revised_json)?);
+    py.detach(|| {
+        Out(abi::expr_schema_compare(
+            base_json.as_ptr(),
+            revised_json.as_ptr(),
+        ))
+        .take()
+    })
+}
+
+/// Applies a delta sequence (the schema_compare output) to a base
+/// schema wire; returns the revised schema wire.
+#[pyfunction]
+fn schema_patch(py: Python<'_>, base_json: &str, deltas_json: &str) -> PyResult<String> {
+    let (base_json, deltas_json) = (cstr(base_json)?, cstr(deltas_json)?);
+    py.detach(|| {
+        Out(abi::expr_schema_patch(
+            base_json.as_ptr(),
+            deltas_json.as_ptr(),
+        ))
+        .take()
+    })
+}
+
+/// An incremental parse session over one EXPRESS source: `wire()`
+/// returns the model wire JSON `parse_schema` returns for the current
+/// source; `apply_edit(start_byte, end_byte, replacement)` applies
+/// one byte-range edit and returns the result JSON (`{"ok":true}` /
+/// `{"ok":false,"error":"..."}`). Released on drop.
+#[pyclass]
+struct Session {
+    handle: usize,
+}
+
+impl Session {
+    fn ptr(&self) -> *mut abi::ExprSession {
+        std::ptr::without_provenance_mut(self.handle)
+    }
+}
+
+#[pymethods]
+impl Session {
+    #[new]
+    fn new(source: &str) -> PyResult<Self> {
+        let source = cstr(source)?;
+        let handle = abi::expr_session_new(source.as_ptr());
+        if handle.is_null() {
+            return Err(PyRuntimeError::new_err(last_error()));
+        }
+        Ok(Self {
+            handle: handle.addr(),
+        })
+    }
+
+    /// Applies one byte-range edit to the session's source and
+    /// re-parses incrementally; returns the result JSON.
+    fn apply_edit(
+        &self,
+        py: Python<'_>,
+        start_byte: usize,
+        end_byte: usize,
+        replacement: &str,
+    ) -> PyResult<String> {
+        let replacement = cstr(replacement)?;
+        let handle = self.handle;
+        py.detach(move || {
+            let ptr = std::ptr::without_provenance_mut::<abi::ExprSession>(handle);
+            Out(abi::expr_session_apply_edit(
+                ptr,
+                start_byte,
+                end_byte,
+                replacement.as_ptr(),
+            ))
+            .take()
+        })
+    }
+
+    /// Returns the session's current model wire JSON.
+    fn wire(&self, py: Python<'_>) -> PyResult<String> {
+        let handle = self.handle;
+        py.detach(move || {
+            let ptr = std::ptr::without_provenance_mut::<abi::ExprSession>(handle);
+            Out(abi::expr_session_wire(ptr)).take()
+        })
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        abi::expr_session_free(self.ptr());
+    }
+}
+
 /// `expressir._native`: every function is JSON in / JSON out (or text),
 /// raising `RuntimeError` with the engine's message on failure.
 #[pymodule(name = "_native")]
@@ -363,5 +607,19 @@ fn expressir_native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(xsd_xml, m)?)?;
     m.add_function(wrap_pyfunction!(lsp_symbols, m)?)?;
     m.add_function(wrap_pyfunction!(lsp_rename_edits, m)?)?;
+    m.add_function(wrap_pyfunction!(scan_remarks, m)?)?;
+    m.add_function(wrap_pyfunction!(uos_parse, m)?)?;
+    m.add_function(wrap_pyfunction!(document_parse, m)?)?;
+    m.add_function(wrap_pyfunction!(json_schema, m)?)?;
+    m.add_function(wrap_pyfunction!(owl, m)?)?;
+    m.add_function(wrap_pyfunction!(interface_dot, m)?)?;
+    m.add_function(wrap_pyfunction!(eval_expression, m)?)?;
+    m.add_function(wrap_pyfunction!(eval_call, m)?)?;
+    m.add_function(wrap_pyfunction!(eval_rules_check, m)?)?;
+    m.add_function(wrap_pyfunction!(eval_population_check, m)?)?;
+    m.add_function(wrap_pyfunction!(eval_builtin, m)?)?;
+    m.add_function(wrap_pyfunction!(schema_compare, m)?)?;
+    m.add_function(wrap_pyfunction!(schema_patch, m)?)?;
+    m.add_class::<Session>()?;
     Ok(())
 }

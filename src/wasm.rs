@@ -209,6 +209,14 @@ pub fn scan_ascii_json(source: String, check_remarks: bool) -> Result<String, St
     serde_json::to_string(&violations).map_err(|e| format!("serialize: {e}"))
 }
 
+/// Scans an EXPRESS source for remarks (expressir-rs#294); returns the
+/// remark-unit rows JSON (`position`, `end_position`, `line`, `text`,
+/// `tag`, `format`). `annotations` enables the EXPRESSdoc forms.
+pub fn scan_remarks_json(source: String, annotations: bool) -> Result<String, String> {
+    let units = crate::remark::scan_with(&source, annotations);
+    serde_json::to_string(&units).map_err(|e| format!("serialize: {e}"))
+}
+
 /// Parses an ISO-10303-21 exchange structure and re-emits it (#642).
 pub fn round_trip_population_json(source: String) -> Result<String, String> {
     crate::population::round_trip_population(&source)
@@ -265,6 +273,96 @@ pub fn lsp_inventory_json(source: String) -> Result<String, String> {
 /// The LSP rename edit rows for one document's declaration path (#646).
 pub fn lsp_rename_edits_json(source: String, path: String) -> Result<String, String> {
     crate::lsp::rename_edits_json(&source, &path)
+}
+
+/// Parses a clause 9 uos document against a schema wire (the schema
+/// node from the model wire); returns the population gate encoding as
+/// JSON (expressir-rs#294).
+pub fn uos_parse_json(xml: String, schema_json: String) -> Result<String, String> {
+    crate::p28::uos_parse_json(&xml, &schema_json)
+}
+
+/// Parses an iso_10303_28 envelope; returns the express elements and
+/// per-uos populations as JSON (expressir-rs#294).
+pub fn document_parse_json(xml: String) -> Result<String, String> {
+    crate::p28::document_parse_json(&xml)
+}
+
+/// Renders a schema wire as a JSON Schema 2020-12 document
+/// (expressir-rs#294).
+pub fn json_schema_json(schema_json: String) -> Result<String, String> {
+    crate::interop::json_schema_json(&schema_json)
+}
+
+/// Renders a schema wire as OWL 2 Turtle; `base_iri` None or empty
+/// selects the default IRI (expressir-rs#294).
+pub fn owl_json(schema_json: String, base_iri: Option<String>) -> Result<String, String> {
+    crate::interop::owl_json(&schema_json, base_iri.as_deref().unwrap_or(""))
+}
+
+/// Renders the interface dependency GraphViz DOT text over a
+/// repository wire; `options_json` None or empty selects the ruby
+/// defaults (expressir-rs#294).
+pub fn interface_dot_json(
+    repository_json: String,
+    root_schema: usize,
+    options_json: Option<String>,
+) -> Result<String, String> {
+    crate::interop::interface_dot_json(&repository_json, root_schema, options_json.as_deref())
+}
+
+/// Evaluates one expression wire against a gate-encoded JSON variable
+/// map (expressir-rs#294).
+pub fn eval_expression_json(
+    expression_json: String,
+    variables_json: String,
+) -> Result<String, String> {
+    crate::eval::evaluate_json(&expression_json, &variables_json)
+}
+
+/// Calls a schema function (falling through to the builtin table) by
+/// name (expressir-rs#294).
+pub fn eval_call_json(
+    schema_json: String,
+    name: String,
+    arguments_json: String,
+) -> Result<String, String> {
+    crate::eval_interpreter::call_json(&schema_json, &name, &arguments_json)
+}
+
+/// Checks a population's WHERE rules against a schema wire
+/// (expressir-rs#294).
+pub fn eval_rules_check_json(
+    schema_json: String,
+    population_json: String,
+) -> Result<String, String> {
+    crate::eval_rules::check_json(&schema_json, &population_json)
+}
+
+/// Checks a population at population scale (WHERE + UNIQUE + global
+/// rules; expressir-rs#294).
+pub fn eval_population_check_json(
+    schema_json: String,
+    population_json: String,
+) -> Result<String, String> {
+    crate::eval_rules::population_check_json(&schema_json, &population_json)
+}
+
+/// Calls one builtin by name over JSON arguments (expressir-rs#294).
+pub fn eval_builtin_json(name: String, arguments_json: String) -> Result<String, String> {
+    crate::eval_builtins::call_builtin_json(&name, &arguments_json)
+}
+
+/// Compares two schema wires; returns the delta sequence JSON
+/// (expressir-rs#294).
+pub fn schema_compare_json(base_json: String, revised_json: String) -> Result<String, String> {
+    crate::schema_compare::compare_json(&base_json, &revised_json)
+}
+
+/// Applies a delta sequence (the compare output envelope) to a base
+/// schema wire (expressir-rs#294).
+pub fn schema_patch_json(base_json: String, deltas_json: String) -> Result<String, String> {
+    crate::schema_compare::patch_json(&base_json, &deltas_json)
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -409,6 +507,88 @@ mod bindings {
         source: String,
     ) -> Result<String, String> {
         super::validate_population_semantic_json(schema_wire, schema_index, source)
+    }
+
+    #[wasm_bindgen]
+    pub fn scan_remarks(source: String, annotations: bool) -> Result<String, String> {
+        super::scan_remarks_json(source, annotations)
+    }
+
+    #[wasm_bindgen]
+    pub fn uos_parse(xml: String, schema_json: String) -> Result<String, String> {
+        super::uos_parse_json(xml, schema_json)
+    }
+
+    #[wasm_bindgen]
+    pub fn document_parse(xml: String) -> Result<String, String> {
+        super::document_parse_json(xml)
+    }
+
+    #[wasm_bindgen]
+    pub fn json_schema(schema_json: String) -> Result<String, String> {
+        super::json_schema_json(schema_json)
+    }
+
+    #[wasm_bindgen]
+    pub fn owl(schema_json: String, base_iri: Option<String>) -> Result<String, String> {
+        super::owl_json(schema_json, base_iri)
+    }
+
+    #[wasm_bindgen]
+    pub fn interface_dot(
+        repository_json: String,
+        root_schema: usize,
+        options_json: Option<String>,
+    ) -> Result<String, String> {
+        super::interface_dot_json(repository_json, root_schema, options_json)
+    }
+
+    #[wasm_bindgen]
+    pub fn eval_expression(
+        expression_json: String,
+        variables_json: String,
+    ) -> Result<String, String> {
+        super::eval_expression_json(expression_json, variables_json)
+    }
+
+    #[wasm_bindgen]
+    pub fn eval_call(
+        schema_json: String,
+        name: String,
+        arguments_json: String,
+    ) -> Result<String, String> {
+        super::eval_call_json(schema_json, name, arguments_json)
+    }
+
+    #[wasm_bindgen]
+    pub fn eval_rules_check(
+        schema_json: String,
+        population_json: String,
+    ) -> Result<String, String> {
+        super::eval_rules_check_json(schema_json, population_json)
+    }
+
+    #[wasm_bindgen]
+    pub fn eval_population_check(
+        schema_json: String,
+        population_json: String,
+    ) -> Result<String, String> {
+        super::eval_population_check_json(schema_json, population_json)
+    }
+
+    #[wasm_bindgen]
+    pub fn eval_builtin(name: String, arguments_json: String) -> Result<String, String> {
+        super::eval_builtin_json(name, arguments_json)
+    }
+
+    #[wasm_bindgen]
+    pub fn schema_compare(base_json: String, revised_json: String) -> Result<String, String> {
+        super::schema_compare_json(base_json, revised_json)
+    }
+
+    #[wasm_bindgen]
+    pub fn schema_patch(base_json: String, deltas_json: String) -> Result<String, String> {
+        super::schema_patch_json(base_json, deltas_json)
     }
 }
 

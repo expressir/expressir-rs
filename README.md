@@ -42,6 +42,19 @@ let tree = ParsedTree::parse("SCHEMA s; END_SCHEMA;")?;
 let wire = tree.to_model_json("s.exp")?;
 ```
 
+## Distribution
+
+See [docs/distribution.md](docs/distribution.md) for the distribution
+artifacts:
+
+- `expressir` CLI binary (`cargo build --release --bin expressir` /
+  `cargo install expressir --locked`)
+- C ABI header `include/expressir.h` (59 `expr_*` functions, opaque
+  `ExprSession`/`ExprSet`/`ExprBatch` handles), generated with cbindgen
+  via `scripts/gen_c_header.sh` and gated by `cargo test --test c_abi_header`
+- container image (`Dockerfile` + `.dockerignore`)
+- Homebrew formula template (`packaging/homebrew/expressir.rb`)
+
 ## Development
 
 ```sh

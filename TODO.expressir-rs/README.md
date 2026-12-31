@@ -296,6 +296,88 @@ errors. Tests: `tests/c_express_abi.rs::writer_and_lsp_entries` and
 `tests/wasm_surface.rs::concat_schema_falls_back_to_the_wire_carried_source`.
 The Python/TypeScript wrapper updates follow from this surface.
 
+## FFI expansion (expressir-rs #294, 2026-12-31)
+
+The stateless engine internals plus the stateful incremental session
+are exported across the three FFI faces (C ABI, PyO3, wasm):
+
+| Feature | C ABI (`src/ffi/c_express.rs`) | PyO3 (`expressir._native`, `--features pyo3`) | wasm (`src/wasm.rs`, wasm32 bindings) |
+|---|---|---|---|
+| Remark scan | `expr_scan_remarks(source, annotations)` | `scan_remarks(source, annotations)` | `scan_remarks(source, annotations)` |
+| P28 uos parse | `expr_uos_parse(xml, schema_json)` | `uos_parse(xml, schema_json)` | `uos_parse(xml, schema_json)` |
+| P28 document parse | `expr_document_parse(xml)` | `document_parse(xml)` | `document_parse(xml)` |
+| Interop JSON Schema | `expr_json_schema(schema_json)` | `json_schema(schema_json)` | `json_schema(schema_json)` |
+| Interop OWL / Turtle | `expr_owl(schema_json, base_iri)` | `owl(schema_json, base_iri=None)` | `owl(schema_json, base_iri)` |
+| Interface GraphViz DOT | `expr_interface_dot(repository_json, root_schema, options_json)` | `interface_dot(repository_json, root_schema, options_json=None)` | `interface_dot(repository_json, root_schema, options_json)` |
+| Evaluator expression | `expr_eval_expression(expression_json, variables_json)` | `eval_expression(expression_json, variables_json)` | `eval_expression(expression_json, variables_json)` |
+| Evaluator function call | `expr_eval_call(schema_json, name, arguments_json)` | `eval_call(schema_json, name, arguments_json)` | `eval_call(schema_json, name, arguments_json)` |
+| Evaluator WHERE rules | `expr_eval_rules_check(schema_json, population_json)` | `eval_rules_check(schema_json, population_json)` | `eval_rules_check(schema_json, population_json)` |
+| Evaluator population check | `expr_eval_population_check(schema_json, population_json)` | `eval_population_check(schema_json, population_json)` | `eval_population_check(schema_json, population_json)` |
+| Evaluator builtin call | `expr_eval_builtin(name, arguments_json)` | `eval_builtin(name, arguments_json)` | `eval_builtin(name, arguments_json)` |
+| Schema compare | `expr_schema_compare(base_json, revised_json)` | `schema_compare(base_json, revised_json)` | `schema_compare(base_json, revised_json)` |
+| Schema patch | `expr_schema_patch(base_json, deltas_json)` | `schema_patch(base_json, deltas_json)` | `schema_patch(base_json, deltas_json)` |
+| Incremental session | `expr_session_new(source)` -> handle; `expr_session_apply_edit(handle, start_byte, end_byte, replacement)`; `expr_session_wire(handle)`; `expr_session_free(handle)` | `Session(source)` with `apply_edit(start_byte, end_byte, replacement)` and `wire()`; freed on drop | — (stateless only; no session handle) |
+
+Contract notes:
+
+- Every C ABI string result is released with `expr_string_free`; NULL
+  plus `expr_last_error()` is the error contract, as for the earlier
+  entries. PyO3 raises `RuntimeError` with the same message; wasm
+  returns `Err(message)`.
+- `expr_scan_remarks` returns a JSON array of rows
+  `{"position", "end_position", "line", "text", "tag", "format"}` —
+  the Ruby `RemarkScanner` serialization; `annotations` non-zero
+  enables the EXPRESSdoc `tail_annotation`/`embedded_annotation`
+  forms (`remark::scan_with`).
+- The schema-taking entries (`expr_uos_parse`, `expr_json_schema`,
+  `expr_owl`, `expr_eval_call`, `expr_eval_rules_check`,
+  `expr_eval_population_check`) take one **schema node** — the
+  `wire["schemas"][0]` of an `expr_parse_schema` wire — not the full
+  ExpFile wire.
+- `expr_owl` returns Turtle text; a NULL or empty `base_iri` selects
+  `https://expressir.org/owl/{schema.id}#`.
+- `expr_interface_dot` returns GraphViz DOT text over a repository
+  wire (`{"schemas": [...]}` or a full ExpFile wire; resolve first so
+  interface targets carry names). `options_json` NULL, empty or JSON
+  null selects the Ruby defaults; an object may set `iface`
+  (`"both"` | `"use"` | `"ref"`, default `"both"`), `uf_color`
+  (default `"blue"`), `rf_color` (default `"green"`), `depth`
+  (non-negative integer or null, default null), `prune` (array of
+  schema names, lowercased, default `[]`) and `version` (header line,
+  default the engine version). Malformed JSON, a non-object, an
+  unknown `iface` or a field of the wrong type errors.
+- The evaluator and schema-compare/patch entries use the existing
+  module gate encodings unchanged; `expr_schema_patch` takes the
+  `expr_schema_compare` output envelope `{"deltas": [...]}`.
+- Incremental session handle: a non-zero id carried as an opaque
+  pointer value, never dereferenced. Live sessions sit in a
+  process-global registry behind per-session mutexes, so NULL, stale
+  and already-freed handles are rejected with the error slot instead
+  of being read, `expr_session_free(NULL)` and repeated frees are
+  no-ops, and sessions are safe to call across threads (mutexes
+  recover from poisoning). `expr_session_new` parses the source;
+  `apply_edit` replaces the byte span `[start_byte, end_byte)` with
+  `replacement` and re-parses incrementally, returning `{"ok":true}`
+  or `{"ok":false,"error":"..."}` for a parse failure (the session
+  keeps the edited source and its next edit re-seeds from a full
+  parse); out-of-range spans, spans split across UTF-8 characters and
+  a NULL replacement are ABI errors (NULL + error slot).
+  `expr_session_wire` returns the same model wire as
+  `expr_parse_schema` (path `source.exp`), or NULL when the session
+  holds no tree after a failed edit. The PyO3 `Session` class wraps
+  the handle and frees it on drop; wasm omits the session.
+- Not exported by this issue (not in its enumerated scope): the
+  compiled set + batch compile, and the formatter
+  `keep_untagged_remarks` flag.
+- Tests: `tests/c_express_abi.rs` (`c_abi_scan_remarks_rows`,
+  `c_abi_p28_reader_surfaces`, `c_abi_interop_surfaces`,
+  `c_abi_eval_surfaces`, `c_abi_schema_compare_and_patch`,
+  `c_abi_incremental_session`) and `tests/wasm_surface.rs`
+  (`scan_remarks_surface`, `p28_reader_surfaces`, `interop_surfaces`,
+  `eval_surfaces`, `schema_compare_patch_surfaces`) pin the success
+  and error paths and byte parity with the internal modules. The
+  Python/TypeScript wrapper updates are separate binding PRs.
+
 ## parsanol 1.8.40 re-baseline (expressir-rs #292, 2026-12-31)
 
 Pin bumped `=1.8.34` → `=1.8.40` (`Cargo.lock`: parsanol and

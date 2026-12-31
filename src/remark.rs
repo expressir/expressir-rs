@@ -12,6 +12,8 @@
 //! scanner byte for byte — including the Ruby `(*)` quirk where the
 //! emitted `end_position` runs one byte past the pattern.
 
+use serde::Serialize;
+
 /// Tail remark (`-- ...`).
 pub const FORMAT_TAIL: &str = "tail";
 
@@ -41,7 +43,11 @@ const RPAREN_BYTE: u8 = b')';
 /// `position` is the byte offset of the opener (`--` or `(*`);
 /// `end_position` is the byte offset one past the closer (the newline
 /// byte for tail remarks, the byte after `*)` for embedded remarks).
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// The `Serialize` shape is the FFI row form and matches the Ruby
+/// `RemarkScanner::Remark` serialization: `position`, `end_position`,
+/// `line`, `text`, `tag`, `format`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct RemarkUnit {
     pub position: usize,
     pub end_position: usize,

@@ -1,18 +1,27 @@
-//! The stable C ABI (expressir#620): a handle-free, JSON-in/JSON-out
-//! surface over the core operations — schema parse, remark attach,
-//! format, check, and the Part 21 population — for FFI tiers that do
-//! not link the crate as a Rust dependency (parsanol-rs's `ffi/c.rs`
-//! pattern: thread-local error slot, `expr_string_free` for every
-//! returned string).
+//! The stable C ABI (expressir#620): a JSON-in/JSON-out surface over
+//! the core operations — schema parse, remark attach, format, check,
+//! and the Part 21 population — for FFI tiers that do not link the
+//! crate as a Rust dependency (parsanol-rs's `ffi/c.rs` pattern:
+//! thread-local error slot, `expr_string_free` for every returned
+//! string). The expansion entries (expressir-rs#294) add the remark
+//! scanner, the P28 readers, the interop writers, the evaluator,
+//! schema compare/patch, and the stateful incremental session handle.
 //!
 //! Error contract: every function returning a string returns NULL on
 //! failure and `expr_last_error()` then holds the message until the
-//! next call on the same thread.
+//! next call on the same thread. The session handle functions
+//! ([`expr_session_new`] and friends) return NULL from
+//! `expr_session_new`; a NULL, stale, or already-freed handle is
+//! rejected with the error slot set.
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::ffi::{c_char, CStr, CString};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::model_json::ModelJsonError;
+use crate::IncrementalSession;
 
 thread_local! {
     static LAST_ERROR: RefCell<CString> = RefCell::new(CString::default());
@@ -597,4 +606,453 @@ pub extern "C" fn expr_xref(
             std::ptr::null_mut()
         }
     }
+}
+
+/// Scans an EXPRESS source for remarks (expressir-rs#294): returns a
+/// JSON array of `RemarkUnit` rows (`position`, `end_position`,
+/// `line`, `text`, `tag`, `format`) in source order. `annotations`
+/// non-zero recognizes the EXPRESSdoc `---` / `(**` forms (the
+/// `remark::scan_with` mode).
+#[no_mangle]
+pub extern "C" fn expr_scan_remarks(source: *const c_char, annotations: i32) -> *mut c_char {
+    let Some(source) = input(source) else {
+        set_error("source is NULL");
+        return std::ptr::null_mut();
+    };
+    let units = crate::remark::scan_with(&source, annotations != 0);
+    match serde_json::to_string(&units) {
+        Ok(json) => out(json),
+        Err(err) => {
+            set_error(&format!("serialize: {err}"));
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// Parses a clause 9 uos document against a schema wire (the schema
+/// node from the model wire, like `expr_uos_xml` takes) — the ruby
+/// `P28::Uos.parse`; returns the population gate encoding as JSON.
+#[no_mangle]
+pub extern "C" fn expr_uos_parse(xml: *const c_char, schema_json: *const c_char) -> *mut c_char {
+    let (Some(xml), Some(schema_json)) = (input(xml), input(schema_json)) else {
+        set_error("xml or schema_json is NULL");
+        return std::ptr::null_mut();
+    };
+    match crate::p28::uos_parse_json(&xml, &schema_json) {
+        Ok(json) => out(json),
+        Err(err) => {
+            set_error(&err);
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// Parses an iso_10303_28 envelope — the ruby `P28::Document.parse`;
+/// returns the express elements, parsed schemas and per-uos
+/// populations as JSON.
+#[no_mangle]
+pub extern "C" fn expr_document_parse(xml: *const c_char) -> *mut c_char {
+    let Some(xml) = input(xml) else {
+        set_error("xml is NULL");
+        return std::ptr::null_mut();
+    };
+    match crate::p28::document_parse_json(&xml) {
+        Ok(json) => out(json),
+        Err(err) => {
+            set_error(&err);
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// Renders a schema wire as a JSON Schema 2020-12 document — the ruby
+/// `Interop::JsonSchema.export`; returns the JSON Schema document.
+#[no_mangle]
+pub extern "C" fn expr_json_schema(schema_json: *const c_char) -> *mut c_char {
+    let Some(schema_json) = input(schema_json) else {
+        set_error("schema_json is NULL");
+        return std::ptr::null_mut();
+    };
+    match crate::interop::json_schema_json(&schema_json) {
+        Ok(json) => out(json),
+        Err(err) => {
+            set_error(&err);
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// Renders a schema wire as OWL 2 Turtle — the ruby
+/// `Interop::Owl.export`; returns the Turtle text. `base_iri` NULL or
+/// empty selects the default `<https://expressir.org/owl/{id}#>` IRI.
+#[no_mangle]
+pub extern "C" fn expr_owl(schema_json: *const c_char, base_iri: *const c_char) -> *mut c_char {
+    let Some(schema_json) = input(schema_json) else {
+        set_error("schema_json is NULL");
+        return std::ptr::null_mut();
+    };
+    let base_iri = input(base_iri).unwrap_or_default();
+    match crate::interop::owl_json(&schema_json, &base_iri) {
+        Ok(text) => out(text),
+        Err(err) => {
+            set_error(&err);
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// Renders the interface dependency GraphViz DOT text over a
+/// repository wire — the ruby `Express::InterfaceDot#write`.
+/// `root_schema` is the root schema's index in `schemas` (negative
+/// clamps to 0). `options_json` is NULL, empty, or a JSON object:
+/// `iface` (`"both"` | `"use"` | `"ref"`, default `"both"`),
+/// `uf_color`/`rf_color` (default `"blue"`/`"green"`), `depth`
+/// (non-negative integer or null, default null), `prune` (array of
+/// schema names, default `[]`) and `version` (header line, default
+/// the engine version).
+#[no_mangle]
+pub extern "C" fn expr_interface_dot(
+    repository_json: *const c_char,
+    root_schema: i32,
+    options_json: *const c_char,
+) -> *mut c_char {
+    let Some(repository_json) = input(repository_json) else {
+        set_error("repository_json is NULL");
+        return std::ptr::null_mut();
+    };
+    let options_json = input(options_json);
+    match crate::interop::interface_dot_json(
+        &repository_json,
+        root_schema.max(0) as usize,
+        options_json.as_deref(),
+    ) {
+        Ok(text) => out(text),
+        Err(err) => {
+            set_error(&err);
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// Evaluates one expression wire against a JSON variable map (the
+/// gate encoding) — the ruby `Eval::Expression.evaluate`; returns the
+/// result value as JSON.
+#[no_mangle]
+pub extern "C" fn expr_eval_expression(
+    expression_json: *const c_char,
+    variables_json: *const c_char,
+) -> *mut c_char {
+    let (Some(expression_json), Some(variables_json)) =
+        (input(expression_json), input(variables_json))
+    else {
+        set_error("expression_json or variables_json is NULL");
+        return std::ptr::null_mut();
+    };
+    match crate::eval::evaluate_json(&expression_json, &variables_json) {
+        Ok(json) => out(json),
+        Err(err) => {
+            set_error(&err);
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// Calls a schema function (falling through to the builtin table like
+/// the ruby interpreter) — the ruby `Interpreter#call`; returns the
+/// result value as JSON.
+#[no_mangle]
+pub extern "C" fn expr_eval_call(
+    schema_json: *const c_char,
+    name: *const c_char,
+    arguments_json: *const c_char,
+) -> *mut c_char {
+    let (Some(schema_json), Some(name), Some(arguments_json)) =
+        (input(schema_json), input(name), input(arguments_json))
+    else {
+        set_error("schema_json, name or arguments_json is NULL");
+        return std::ptr::null_mut();
+    };
+    match crate::eval_interpreter::call_json(&schema_json, &name, &arguments_json) {
+        Ok(json) => out(json),
+        Err(err) => {
+            set_error(&err);
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// Checks a population's WHERE rules against a schema wire — the ruby
+/// `Eval::Rules.check`; returns the RuleResult sequence JSON.
+#[no_mangle]
+pub extern "C" fn expr_eval_rules_check(
+    schema_json: *const c_char,
+    population_json: *const c_char,
+) -> *mut c_char {
+    let (Some(schema_json), Some(population_json)) = (input(schema_json), input(population_json))
+    else {
+        set_error("schema_json or population_json is NULL");
+        return std::ptr::null_mut();
+    };
+    match crate::eval_rules::check_json(&schema_json, &population_json) {
+        Ok(json) => out(json),
+        Err(err) => {
+            set_error(&err);
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// Checks a population at population scale (WHERE rules over the
+/// subtype hierarchy, UNIQUE rules, global rules) — the ruby
+/// `Eval::Population.check`; returns the findings envelope JSON
+/// `{ "findings": [...] }`.
+#[no_mangle]
+pub extern "C" fn expr_eval_population_check(
+    schema_json: *const c_char,
+    population_json: *const c_char,
+) -> *mut c_char {
+    let (Some(schema_json), Some(population_json)) = (input(schema_json), input(population_json))
+    else {
+        set_error("schema_json or population_json is NULL");
+        return std::ptr::null_mut();
+    };
+    match crate::eval_rules::population_check_json(&schema_json, &population_json) {
+        Ok(json) => out(json),
+        Err(err) => {
+            set_error(&err);
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// Calls one builtin by name over JSON arguments — the ruby builtin
+/// table; returns the result value as JSON.
+#[no_mangle]
+pub extern "C" fn expr_eval_builtin(
+    name: *const c_char,
+    arguments_json: *const c_char,
+) -> *mut c_char {
+    let (Some(name), Some(arguments_json)) = (input(name), input(arguments_json)) else {
+        set_error("name or arguments_json is NULL");
+        return std::ptr::null_mut();
+    };
+    match crate::eval_builtins::call_builtin_json(&name, &arguments_json) {
+        Ok(json) => out(json),
+        Err(err) => {
+            set_error(&err);
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// Compares two schema wires — the ruby `Express::SchemaCompare`; the
+/// delta sequence JSON `{ "deltas": [...] }` is the patch input.
+#[no_mangle]
+pub extern "C" fn expr_schema_compare(
+    base_json: *const c_char,
+    revised_json: *const c_char,
+) -> *mut c_char {
+    let (Some(base_json), Some(revised_json)) = (input(base_json), input(revised_json)) else {
+        set_error("base_json or revised_json is NULL");
+        return std::ptr::null_mut();
+    };
+    match crate::schema_compare::compare_json(&base_json, &revised_json) {
+        Ok(json) => out(json),
+        Err(err) => {
+            set_error(&err);
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// Applies a delta sequence to a base schema wire — the ruby
+/// `Express::SchemaPatch.apply`. `deltas_json` is the
+/// `expr_schema_compare` output envelope (`{ "deltas": [...] }`);
+/// returns the revised schema wire.
+#[no_mangle]
+pub extern "C" fn expr_schema_patch(
+    base_json: *const c_char,
+    deltas_json: *const c_char,
+) -> *mut c_char {
+    let (Some(base_json), Some(deltas_json)) = (input(base_json), input(deltas_json)) else {
+        set_error("base_json or deltas_json is NULL");
+        return std::ptr::null_mut();
+    };
+    match crate::schema_compare::patch_json(&base_json, &deltas_json) {
+        Ok(json) => out(json),
+        Err(err) => {
+            set_error(&err);
+            std::ptr::null_mut()
+        }
+    }
+}
+
+// ---------------------------------------------------------------------
+// Incremental session handle (expressir-rs#294)
+// ---------------------------------------------------------------------
+
+/// Opaque handle to an incremental session (see [`expr_session_new`]).
+///
+/// Handles are non-zero ids carried as opaque pointer values — the
+/// engine never dereferences them and allocates nothing at the
+/// pointer address. The live sessions sit in a process-global
+/// registry keyed by that id (each behind its own mutex), so a NULL,
+/// stale, or already-freed handle is rejected with the last-error slot
+/// instead of being read, and freeing twice is a no-op.
+pub enum ExprSession {}
+
+type SessionHandle = Arc<Mutex<IncrementalSession>>;
+
+fn session_registry() -> &'static Mutex<HashMap<usize, SessionHandle>> {
+    static REGISTRY: OnceLock<Mutex<HashMap<usize, SessionHandle>>> = OnceLock::new();
+    REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn next_session_id() -> usize {
+    static NEXT: AtomicUsize = AtomicUsize::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+fn lookup_session(handle: *mut ExprSession) -> Option<SessionHandle> {
+    if handle.is_null() {
+        return None;
+    }
+    let id = handle.addr();
+    session_registry()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(&id)
+        .cloned()
+}
+
+/// Opens an incremental session over `source`; returns its opaque
+/// handle, or NULL with the error slot set when the source does not
+/// parse. The caller owns the handle and releases it with
+/// [`expr_session_free`] (or passes it to [`expr_session_apply_edit`]
+/// / [`expr_session_wire`] first).
+#[no_mangle]
+pub extern "C" fn expr_session_new(source: *const c_char) -> *mut ExprSession {
+    let Some(source) = input(source) else {
+        set_error("source is NULL");
+        return std::ptr::null_mut();
+    };
+    match IncrementalSession::new(&source) {
+        Ok(session) => {
+            let id = next_session_id();
+            session_registry()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .insert(id, Arc::new(Mutex::new(session)));
+            std::ptr::without_provenance_mut(id)
+        }
+        Err(err) => {
+            set_error(&format!("session: {err:?}"));
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// Applies one byte-range edit — replace the bytes
+/// `[start_byte, end_byte)` of the session's source with
+/// `replacement` — and re-parses incrementally. Returns a result JSON
+/// object: `{"ok":true}` when the edited source parses,
+/// `{"ok":false,"error":"..."}` when it does not (the session keeps
+/// the edited source and its next edit re-seeds from a full parse).
+/// Returns NULL with the error slot set for a NULL or stale handle, a
+/// NULL replacement, an out-of-range span, or a span whose ends are
+/// not UTF-8 character boundaries.
+#[no_mangle]
+pub extern "C" fn expr_session_apply_edit(
+    handle: *mut ExprSession,
+    start_byte: usize,
+    end_byte: usize,
+    replacement: *const c_char,
+) -> *mut c_char {
+    let Some(session) = lookup_session(handle) else {
+        set_error("session handle is NULL or invalid");
+        return std::ptr::null_mut();
+    };
+    let Some(replacement) = input(replacement) else {
+        set_error("replacement is NULL");
+        return std::ptr::null_mut();
+    };
+    let mut session = session
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let current = session.source();
+    if start_byte > end_byte || end_byte > current.len() {
+        set_error(&format!(
+            "edit range [{start_byte}, {end_byte}) is out of bounds for source length {}",
+            current.len()
+        ));
+        return std::ptr::null_mut();
+    }
+    if !current.is_char_boundary(start_byte) || !current.is_char_boundary(end_byte) {
+        set_error(&format!(
+            "edit range [{start_byte}, {end_byte}) is not on UTF-8 character boundaries"
+        ));
+        return std::ptr::null_mut();
+    }
+    let old_length = end_byte - start_byte;
+    let mut new_source = String::with_capacity(current.len() - old_length + replacement.len());
+    new_source.push_str(&current[..start_byte]);
+    new_source.push_str(&replacement);
+    new_source.push_str(&current[end_byte..]);
+    let outcome = session.apply_edit(start_byte, old_length, replacement.len(), &new_source);
+    let result = match outcome {
+        Ok(()) => serde_json::json!({ "ok": true }),
+        Err(err) => serde_json::json!({ "ok": false, "error": format!("{err:?}") }),
+    };
+    match serde_json::to_string(&result) {
+        Ok(json) => out(json),
+        Err(err) => {
+            set_error(&format!("serialize: {err}"));
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// Emits the session's current model wire JSON — the same shape
+/// [`expr_parse_schema`] returns (`source.exp` path). Returns NULL
+/// with the error slot set for a NULL or stale handle, or when the
+/// session holds no tree (its last edit failed to parse).
+#[no_mangle]
+pub extern "C" fn expr_session_wire(handle: *mut ExprSession) -> *mut c_char {
+    let Some(session) = lookup_session(handle) else {
+        set_error("session handle is NULL or invalid");
+        return std::ptr::null_mut();
+    };
+    let session = session
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    match session.to_model_json("source.exp") {
+        Ok(value) => match serde_json::to_string(&value) {
+            Ok(json) => out(json),
+            Err(err) => {
+                set_error(&format!("serialize: {err}"));
+                std::ptr::null_mut()
+            }
+        },
+        Err(ModelJsonError::MissingNode) => {
+            set_error("session has no tree (the last edit failed to parse)");
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// Releases a session handle from [`expr_session_new`]. NULL handles
+/// and handles that were already freed are ignored, so a double free
+/// is a no-op; any later use of the freed handle is rejected with the
+/// error slot set.
+#[no_mangle]
+pub extern "C" fn expr_session_free(handle: *mut ExprSession) {
+    if handle.is_null() {
+        return;
+    }
+    let id = handle.addr();
+    let removed = session_registry()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .remove(&id);
+    drop(removed);
 }

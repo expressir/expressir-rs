@@ -160,3 +160,290 @@ fn concat_schema_falls_back_to_the_wire_carried_source() {
     assert!(artifact.contains("SCHEMA mim;"), "{artifact}");
     assert!(artifact.contains("ENTITY a;"), "{artifact}");
 }
+
+/// The first schema node of `source` as JSON — what the schema-taking
+/// expansion entries consume.
+fn schema_node_json(source: &str) -> String {
+    let wire = wasm::wire_schema_json(source.to_string()).expect("wire parse");
+    let wire: serde_json::Value = serde_json::from_str(&wire).expect("wire json");
+    wire["schemas"][0].to_string()
+}
+
+#[test]
+fn scan_remarks_surface() {
+    let source = "SCHEMA demo;\n  (*\"demo.e\" the note *)\nEND_SCHEMA;\n";
+    let json = wasm::scan_remarks_json(source.to_string(), false).expect("remarks");
+    let rows: serde_json::Value = serde_json::from_str(&json).expect("remark rows");
+    assert_eq!(rows[0]["format"], "embedded", "{json}");
+    assert_eq!(rows[0]["tag"], "demo.e", "{json}");
+    assert_eq!(rows[0]["text"], "the note", "{json}");
+    assert_eq!(
+        json,
+        serde_json::to_string(&expressir::remark::scan_with(source, false)).unwrap()
+    );
+    let annotated = "SCHEMA demo;\n  --- a schema annotation\nEND_SCHEMA;\n";
+    let rows: serde_json::Value =
+        serde_json::from_str(&wasm::scan_remarks_json(annotated.to_string(), true).unwrap())
+            .expect("annotation rows");
+    assert_eq!(rows[0]["format"], "tail_annotation", "{rows}");
+}
+
+#[test]
+fn p28_reader_surfaces() {
+    let schema = schema_node_json(
+        "SCHEMA demo;\n  ENTITY thing;\n    label : STRING;\n  END_ENTITY;\nEND_SCHEMA;\n",
+    );
+    let uos = "<ep:uos id=\"uos01\" express=\"demo\" xmlns:ep=\"URN:demo\">\
+<ep:thing id=\"id1\"><Label>gadget</Label></ep:thing>\
+</ep:uos>";
+    let json = wasm::uos_parse_json(uos.to_string(), schema.clone()).expect("uos parse");
+    assert_eq!(json, expressir::p28::uos_parse_json(uos, &schema).unwrap());
+    let value: serde_json::Value = serde_json::from_str(&json).expect("population json");
+    assert_eq!(value["instances"][0]["id"], 1, "{json}");
+    assert_eq!(
+        value["instances"][0]["records"][0]["keyword"], "THING",
+        "{json}"
+    );
+    assert_eq!(
+        value["instances"][0]["records"][0]["params"][0], "gadget",
+        "{json}"
+    );
+    assert!(wasm::uos_parse_json("<wrong_root/>".to_string(), schema).is_err());
+
+    let document = "<iso_10303_28>\
+<express id=\"x1\" schema_name=\"demo\">SCHEMA demo; ENTITY thing; label : STRING; END_ENTITY; END_SCHEMA;</express>\
+<uos schema=\"x1\"><thing id=\"id1\"><Label>gadget</Label></thing></uos>\
+</iso_10303_28>";
+    let json = wasm::document_parse_json(document.to_string()).expect("document parse");
+    assert_eq!(json, expressir::p28::document_parse_json(document).unwrap());
+    let value: serde_json::Value = serde_json::from_str(&json).expect("document json");
+    assert_eq!(value["express"][0]["id"], "x1", "{json}");
+    assert_eq!(value["express"][0]["schema_name"], "demo", "{json}");
+    assert_eq!(
+        value["units"]["x1"]["instances"][0]["records"][0]["keyword"], "THING",
+        "{json}"
+    );
+    assert!(wasm::document_parse_json("<wrong_root/>".to_string()).is_err());
+}
+
+#[test]
+fn interop_surfaces() {
+    let source = "SCHEMA demo;\n  TYPE color = ENUMERATION OF (red, green);\n  END_TYPE;\n  ENTITY thing;\n    label : STRING;\n    tint : color;\n  END_ENTITY;\nEND_SCHEMA;\n";
+    let schema = schema_node_json(source);
+
+    let json_schema = wasm::json_schema_json(schema.clone()).expect("json schema");
+    assert_eq!(
+        json_schema,
+        expressir::interop::json_schema_json(&schema).unwrap()
+    );
+    let value: serde_json::Value = serde_json::from_str(&json_schema).expect("json schema");
+    assert_eq!(
+        value["$schema"],
+        "https://json-schema.org/draft/2020-12/schema"
+    );
+    assert!(value["$defs"].get("thing").is_some(), "{json_schema}");
+    assert!(wasm::json_schema_json("{not json".to_string()).is_err());
+
+    let owl = wasm::owl_json(schema.clone(), None).expect("owl");
+    assert_eq!(owl, expressir::interop::owl_json(&schema, "").unwrap());
+    assert!(
+        owl.contains("@prefix ex: <https://expressir.org/owl/demo#> ."),
+        "{owl}"
+    );
+    assert!(owl.contains("ex:thing"), "{owl}");
+    let owl_iri = wasm::owl_json(schema.clone(), Some("https://example.org/x#".to_string()))
+        .expect("owl iri");
+    assert_eq!(
+        owl_iri,
+        expressir::interop::owl_json(&schema, "https://example.org/x#").unwrap()
+    );
+    assert!(
+        owl_iri.contains("@prefix ex: <https://example.org/x#> ."),
+        "{owl_iri}"
+    );
+    assert!(wasm::owl_json("{not json".to_string(), None).is_err());
+
+    let two = "SCHEMA base;\n  ENTITY b;\n  END_ENTITY;\nEND_SCHEMA;\nSCHEMA user_schema;\n  USE FROM base;\n  ENTITY u;\n  END_ENTITY;\nEND_SCHEMA;\n";
+    let wire = wasm::wire_schema_json(two.to_string()).expect("two-schema wire");
+    let resolved = wasm::resolve_json(wire).expect("resolve");
+    let dot = wasm::interface_dot_json(resolved.clone(), 1, None).expect("dot");
+    assert_eq!(
+        dot,
+        expressir::interop::interface_dot_json(&resolved, 1, None).unwrap()
+    );
+    assert!(
+        dot.contains(&format!("//    {}\n", env!("CARGO_PKG_VERSION"))),
+        "{dot}"
+    );
+    assert!(dot.contains("edge [color=blue];"), "{dot}");
+    assert!(dot.contains("edge [color=green];"), "{dot}");
+    assert!(dot.contains("user_schema -> base"), "{dot}");
+    let options = Some(
+        r#"{"iface":"use","uf_color":"red","rf_color":"orange","depth":1,"prune":[],"version":"9.9.9"}"#
+            .to_string(),
+    );
+    let dot_use = wasm::interface_dot_json(resolved.clone(), 1, options.clone()).expect("dot use");
+    assert_eq!(
+        dot_use,
+        expressir::interop::interface_dot_json(&resolved, 1, options.as_deref()).unwrap()
+    );
+    assert!(dot_use.contains("//    9.9.9\n"), "{dot_use}");
+    assert!(dot_use.contains("edge [color=red];"), "{dot_use}");
+    assert!(!dot_use.contains("edge [color=orange];"), "{dot_use}");
+    assert!(wasm::interface_dot_json(
+        resolved.clone(),
+        1,
+        Some(r#"{"iface":"sideways"}"#.to_string())
+    )
+    .is_err());
+    assert!(wasm::interface_dot_json(resolved, 1, Some("{".to_string())).is_err());
+    assert!(wasm::interface_dot_json("not json".to_string(), 0, None).is_err());
+}
+
+#[test]
+fn eval_surfaces() {
+    let literal_expr = r#"{"_class":"Expressir::Model::Expressions::BinaryExpression","operator":"ADDITION","operand1":{"_class":"Expressir::Model::Literals::Integer","value":"3"},"operand2":{"_class":"Expressir::Model::Literals::Integer","value":"4"}}"#;
+    let result = wasm::eval_expression_json(literal_expr.to_string(), "{}".to_string())
+        .expect("eval expression");
+    assert_eq!(result, "7");
+    assert_eq!(
+        result,
+        expressir::eval::evaluate_json(literal_expr, "{}").unwrap()
+    );
+    let var_expr = r#"{"_class":"Expressir::Model::Expressions::BinaryExpression","operator":"ADDITION","operand1":{"_class":"Expressir::Model::References::SimpleReference","id":"x"},"operand2":{"_class":"Expressir::Model::Literals::Integer","value":"2"}}"#;
+    assert_eq!(
+        wasm::eval_expression_json(var_expr.to_string(), r#"{"x":5}"#.to_string()).unwrap(),
+        "7"
+    );
+    assert!(wasm::eval_expression_json(var_expr.to_string(), "{}".to_string()).is_err());
+
+    let schema = schema_node_json(
+        "SCHEMA demo;\n  FUNCTION add(a : INTEGER; b : INTEGER) : INTEGER;\n    RETURN (a + b);\n  END_FUNCTION;\nEND_SCHEMA;\n",
+    );
+    let result = wasm::eval_call_json(schema.clone(), "add".to_string(), "[3,4]".to_string())
+        .expect("eval call");
+    assert_eq!(result, "7");
+    assert_eq!(
+        result,
+        expressir::eval_interpreter::call_json(&schema, "add", "[3,4]").unwrap()
+    );
+    assert!(wasm::eval_call_json(schema, "mystery_fn".to_string(), "[1]".to_string()).is_err());
+
+    let rules_schema = schema_node_json(
+        "SCHEMA eval_rules_gate;\n  ENTITY base;\n    code : INTEGER;\n  END_ENTITY;\n  ENTITY node SUBTYPE OF (base);\n    label : STRING;\n  WHERE\n    named : label <> '';\n    check_code : code > 0;\n  END_ENTITY;\nEND_SCHEMA;\n",
+    );
+    let population = r#"{"instances":[{"id":1,"records":[{"keyword":"NODE","params":[{"number":"5"},"a"]}]},{"id":2,"records":[{"keyword":"NODE","params":[{"number":"0"},""]}]}]}"#;
+    let checked = wasm::eval_rules_check_json(rules_schema.clone(), population.to_string())
+        .expect("rules check");
+    assert_eq!(
+        checked,
+        expressir::eval_rules::check_json(&rules_schema, population).unwrap()
+    );
+    let value: serde_json::Value = serde_json::from_str(&checked).expect("rules result json");
+    assert_eq!(
+        value["results"].as_array().map(Vec::len),
+        Some(4),
+        "{checked}"
+    );
+    assert!(wasm::eval_rules_check_json(rules_schema, "{}".to_string()).is_err());
+
+    let pop_schema = schema_node_json(
+        "SCHEMA pop_demo;\n  ENTITY base ABSTRACT SUPERTYPE;\n    code : INTEGER;\n  END_ENTITY;\n  ENTITY material SUBTYPE OF (base);\n    UNIQUE u1 : code;\n    WHERE nonneg : code >= 0;\n  END_ENTITY;\n  ENTITY special SUBTYPE OF (material);\n  END_ENTITY;\n  ENTITY document SUBTYPE OF (base);\n    text : STRING;\n  END_ENTITY;\nEND_SCHEMA;\n",
+    );
+    let duplicate = r#"{"instances":[{"id":1,"records":[{"keyword":"MATERIAL","params":[{"number":"9"}]}]},{"id":2,"records":[{"keyword":"SPECIAL","params":[{"number":"9"}]}]}]}"#;
+    let findings = wasm::eval_population_check_json(pop_schema.clone(), duplicate.to_string())
+        .expect("population check");
+    assert_eq!(
+        findings,
+        expressir::eval_rules::population_check_json(&pop_schema, duplicate).unwrap()
+    );
+    let value: serde_json::Value = serde_json::from_str(&findings).expect("findings json");
+    assert!(
+        !value["findings"]
+            .as_array()
+            .expect("findings array")
+            .is_empty(),
+        "{findings}"
+    );
+    let clean =
+        r#"{"instances":[{"id":1,"records":[{"keyword":"MATERIAL","params":[{"number":"5"}]}]}]}"#;
+    let clean_findings = wasm::eval_population_check_json(pop_schema.clone(), clean.to_string())
+        .expect("clean population check");
+    let value: serde_json::Value = serde_json::from_str(&clean_findings).expect("findings json");
+    assert!(
+        value["findings"]
+            .as_array()
+            .expect("findings array")
+            .is_empty(),
+        "{clean_findings}"
+    );
+    assert!(wasm::eval_population_check_json(pop_schema, "not json".to_string()).is_err());
+
+    let abs = wasm::eval_builtin_json("ABS".to_string(), "[-5]".to_string()).expect("builtin");
+    assert_eq!(abs, "5");
+    assert_eq!(
+        abs,
+        expressir::eval_builtins::call_builtin_json("ABS", "[-5]").unwrap()
+    );
+    assert_eq!(
+        wasm::eval_builtin_json("ODD".to_string(), "[7]".to_string()).unwrap(),
+        r#"{"logical":"TRUE"}"#
+    );
+    assert!(wasm::eval_builtin_json("NO_SUCH_BUILTIN".to_string(), "[1]".to_string()).is_err());
+    assert!(wasm::eval_builtin_json("ABS".to_string(), "not json".to_string()).is_err());
+}
+
+#[test]
+fn schema_compare_patch_surfaces() {
+    let base = schema_node_json(
+        "SCHEMA demo;\n  ENTITY part;\n    name : STRING;\n  END_ENTITY;\nEND_SCHEMA;\n",
+    );
+    let revised = schema_node_json(
+        "SCHEMA demo;\n  ENTITY part;\n    name : STRING;\n    code : INTEGER;\n  END_ENTITY;\n  ENTITY bundle;\n  END_ENTITY;\nEND_SCHEMA;\n",
+    );
+
+    let deltas = wasm::schema_compare_json(base.clone(), revised.clone()).expect("compare");
+    assert_eq!(
+        deltas,
+        expressir::schema_compare::compare_json(&base, &revised).unwrap()
+    );
+    let value: serde_json::Value = serde_json::from_str(&deltas).expect("deltas json");
+    let ops: Vec<&str> = value["deltas"]
+        .as_array()
+        .expect("delta array")
+        .iter()
+        .filter_map(|delta| delta["op"].as_str())
+        .collect();
+    assert!(ops.contains(&"added"), "{deltas}");
+    assert!(deltas.contains("\"bundle\""), "{deltas}");
+    assert!(deltas.contains("\"code\""), "{deltas}");
+
+    let patched = wasm::schema_patch_json(base.clone(), deltas.clone()).expect("patch");
+    assert_eq!(
+        patched,
+        expressir::schema_compare::patch_json(&base, &deltas).unwrap()
+    );
+    let value: serde_json::Value = serde_json::from_str(&patched).expect("patched schema");
+    let entities = value["entities"].as_array().expect("entities");
+    assert!(
+        entities.iter().any(|entity| entity["id"] == "bundle"),
+        "{patched}"
+    );
+    let part = entities
+        .iter()
+        .find(|entity| entity["id"] == "part")
+        .expect("part entity");
+    assert!(
+        part["attributes"]
+            .as_array()
+            .expect("attributes")
+            .iter()
+            .any(|attribute| attribute["id"] == "code"),
+        "{patched}"
+    );
+
+    assert!(wasm::schema_compare_json("not json".to_string(), revised.clone()).is_err());
+    assert!(wasm::schema_compare_json(base.clone(), "not json".to_string()).is_err());
+    assert!(wasm::schema_patch_json("not json".to_string(), deltas.clone()).is_err());
+    assert!(wasm::schema_patch_json(base, "not json".to_string()).is_err());
+}

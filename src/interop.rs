@@ -162,6 +162,121 @@ pub fn interface_dot(repository: &Value, root_schema: usize, options: &DotOption
     out
 }
 
+/// The `interface_dot` FFI options — the JSON form of [`DotOptions`].
+/// Defaults match the ruby `InterfaceDot#initialize`: `iface` "both",
+/// `uf_color` "blue", `rf_color` "green", `depth` null (no limit),
+/// `prune` empty, and the engine version for the header line. `prune`
+/// names are lowercased like the ruby constructor.
+struct DotOptionsJson {
+    iface: String,
+    uf_color: String,
+    rf_color: String,
+    depth: Option<usize>,
+    prune: Vec<String>,
+    version: String,
+}
+
+fn string_option(map: &Map<String, Value>, key: &str, default: &str) -> Result<String, String> {
+    match map.get(key) {
+        None | Some(Value::Null) => Ok(default.to_string()),
+        Some(value) => value
+            .as_str()
+            .map(str::to_string)
+            .ok_or_else(|| format!("options json: {key} must be a string")),
+    }
+}
+
+impl DotOptionsJson {
+    /// `options_json` None, empty, or JSON null selects the defaults;
+    /// an object may carry any subset of the [`DotOptions`] fields
+    /// (null values also mean the default). Malformed JSON, a
+    /// non-object, or a field of the wrong type is an error.
+    fn from_json(options_json: Option<&str>) -> Result<Self, String> {
+        let mut options = DotOptionsJson {
+            iface: "both".to_string(),
+            uf_color: "blue".to_string(),
+            rf_color: "green".to_string(),
+            depth: None,
+            prune: Vec::new(),
+            version: crate::VERSION.to_string(),
+        };
+        let Some(text) = options_json.filter(|text| !text.trim().is_empty()) else {
+            return Ok(options);
+        };
+        let value: Value = serde_json::from_str(text).map_err(|e| format!("options json: {e}"))?;
+        if value.is_null() {
+            return Ok(options);
+        }
+        let Some(map) = value.as_object() else {
+            return Err("options json: expected an object or null".to_string());
+        };
+        let iface = string_option(map, "iface", "both")?;
+        if !matches!(iface.as_str(), "both" | "use" | "ref") {
+            return Err(format!(
+                "options json: iface must be \"both\", \"use\" or \"ref\" (got {iface:?})"
+            ));
+        }
+        options.iface = iface;
+        options.uf_color = string_option(map, "uf_color", "blue")?;
+        options.rf_color = string_option(map, "rf_color", "green")?;
+        options.version = string_option(map, "version", crate::VERSION)?;
+        match map.get("depth") {
+            None | Some(Value::Null) => {}
+            Some(value) => {
+                options.depth = Some(
+                    value
+                        .as_u64()
+                        .ok_or("options json: depth must be a non-negative integer or null")?
+                        as usize,
+                );
+            }
+        }
+        match map.get("prune") {
+            None | Some(Value::Null) => {}
+            Some(value) => {
+                let items = value
+                    .as_array()
+                    .ok_or("options json: prune must be an array of strings")?;
+                let mut prune = Vec::with_capacity(items.len());
+                for item in items {
+                    let name = item
+                        .as_str()
+                        .ok_or("options json: prune must be an array of strings")?;
+                    prune.push(name.to_lowercase());
+                }
+                options.prune = prune;
+            }
+        }
+        Ok(options)
+    }
+}
+
+/// The delegation entry: a repository wire (`{ "schemas": [...] }` or
+/// a full ExpFile wire), the root schema index, and the options JSON
+/// (`iface`, `uf_color`, `rf_color`, `depth`, `prune`, `version`; None
+/// or empty = ruby defaults) in, the GraphViz DOT text out.
+pub fn interface_dot_json(
+    repository_json: &str,
+    root_schema: usize,
+    options_json: Option<&str>,
+) -> Result<String, String> {
+    let repository: Value =
+        serde_json::from_str(repository_json).map_err(|e| format!("repository json: {e}"))?;
+    let options = DotOptionsJson::from_json(options_json)?;
+    Ok(interface_dot(
+        &repository,
+        root_schema,
+        &DotOptions {
+            iface: &options.iface,
+            uf_color: &options.uf_color,
+            rf_color: &options.rf_color,
+            depth: options.depth,
+            prune: &options.prune,
+            version: &options.version,
+        },
+    ))
+}
+
 // ---------------------------------------------------------------------
 // Interop::Owl
 // ---------------------------------------------------------------------

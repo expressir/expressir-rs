@@ -1,31 +1,32 @@
-//! Allocation-lean drop-in for parsanol's `to_parslet_compatible`
-//! normalization.
+//! The allocation-lean normalizer, kept as the test-only regression
+//! oracle for parsanol's `to_parslet_compatible`.
 //!
-//! `ParsedTree::parse` normalizes the raw bytecode-VM / packrat tree
-//! into the parslet-shaped tree the walk layers consume (single-key
-//! camelCase rule hashes, arrays for repetitions, input refs for
-//! strings). The stage split on the SRL corpus (TODO.expressir-rs/README,
-//! expressir#983) put it at ~1.8 s CPU of a ~5 s parse→wire pipeline,
-//! and sampling shows ~2/3 of that time inside the allocator: the
-//! parsanol implementation navigates with the owned arena accessors
-//! (`get_array` — a `Vec` clone per visit; `get_hash_items` — a
-//! `String` copy per key; `tag_text` — a `String` per tag probe), builds
-//! a `String` per token it never joins, and allocates a `HashMap` per
-//! sequence node.
+//! The production parse path (`ParsedTree`, the incremental VM session)
+//! delegates to parsanol's `portable::to_parslet_compatible` /
+//! `NormalizeCache`; parsanol 1.8.40's rewrite picked up the
+//! key-indexed, allocation-lean approach that originated here and
+//! measures slightly faster, so this module is compiled under
+//! `cfg(test)` only. Its unit test compares it against the upstream
+//! function — deep-equal trees and byte-equal `model_json` wires — on
+//! every `tests/fixtures` document and on the files named by
+//! `INCREMENTAL_EXTRA_CORPUS` when set, which is what made the
+//! delegation safe.
 //!
-//! This module is a line-for-line port of parsanol-1.8.34's
-//! `portable::parslet_transform` semantics over the arena's borrowed
-//! accessors (`array_item_at`, `hash_item_at`): same shapes, same
-//! outputs, same arena write order — only the intermediate allocations
-//! change. On parsanol 1.8.40 the key identity is its interned pool
-//! index (`hash_key_index_at` / `hash_pair_indexed_at`) and single-key
-//! wraps are stored with `store_hash_indexed_key` — no key-text
-//! interning per wrap. The borrowed `hash_item` view is never used: the
-//! engine builds it lazily across the whole hash pool and drops it by
-//! every pool write, so interleaving it with the stores below made
-//! normalize quadratic. The version is pinned (`parsanol = "=1.8.40"`
-//! in Cargo.toml); the unit tests below and the `vm_model_parity`
-//! example gate content equality against the upstream function itself.
+//! History: the original port replaced parsanol 1.8.34's
+//! `to_parslet_compatible`, whose stage cost on the SRL corpus
+//! (TODO.expressir-rs/README, expressir#983) was ~1.8 s CPU of a ~5 s
+//! parse→wire pipeline — ~2/3 inside the allocator: the owned arena
+//! accessors (`get_array` — a `Vec` clone per visit; `get_hash_items` —
+//! a `String` copy per key; `tag_text` — a `String` per tag probe),
+//! a `String` per token it never joins, and a `HashMap` per sequence
+//! node. This module was a line-for-line port of its semantics over
+//! the arena's borrowed accessors (`array_item_at`, `hash_item_at`);
+//! on parsanol 1.8.40 the key identity is the interned pool index
+//! (`hash_key_index_at` / `hash_pair_indexed_at`) and single-key wraps
+//! use `store_hash_indexed_key`, and the borrowed `hash_item` view is
+//! never touched (the engine builds it lazily across the whole hash
+//! pool and drops it on every pool write). The version is pinned
+//! (`parsanol = "=1.8.40"` in Cargo.toml).
 
 use parsanol::portable::{AstArena, AstNode};
 
@@ -1037,6 +1038,9 @@ mod tests {
         let mut arena = AstArena::for_input(source.len());
         arena.set_input(source.to_string());
         let mut parser = PortableParser::new(grammar, source, &mut arena);
+        // The parse-side dispatcher owns a 64 MiB parser stack: corpus
+        // documents exceed a test thread's stack on the walker.
+        parser.set_stack_dispatch(parsanol::portable::StackDispatch::Worker);
         let raw = parser.parse().expect("fixture parses");
         (arena, raw)
     }
@@ -1051,6 +1055,16 @@ mod tests {
             .map(|e| e.path())
             .filter(|p| p.extension().is_some_and(|ext| ext == "exp"))
             .collect();
+        // The optional corpus gate: `INCREMENTAL_EXTRA_CORPUS` (`:`
+        // separated paths, the same variable the incremental parity
+        // gate reads) extends the fixtures with a wider corpus.
+        if let Some(extra) = std::env::var_os("INCREMENTAL_EXTRA_CORPUS") {
+            for entry in std::env::split_paths(&extra) {
+                if entry.is_file() && entry.extension().is_some_and(|ext| ext == "exp") {
+                    entries.push(entry);
+                }
+            }
+        }
         entries.sort();
         for path in entries {
             let source = std::fs::read_to_string(&path).expect("read fixture");
@@ -1074,5 +1088,8 @@ mod tests {
             checked += 1;
         }
         assert!(checked >= 10, "expected the fixture corpus, saw {checked}");
+        eprintln!(
+            "normalize oracle: {checked} documents checked (trees and model_json wires equal)"
+        );
     }
 }

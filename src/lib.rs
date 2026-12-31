@@ -26,6 +26,11 @@ pub mod interop;
 pub mod lsp;
 pub mod model;
 pub mod model_json;
+/// The allocation-lean normalizer, kept as the regression oracle for
+/// parsanol's `to_parslet_compatible` (the production parse path now
+/// delegates to the upstream function; see
+/// `normalize::tests::matches_upstream_on_every_fixture`).
+#[cfg(test)]
 mod normalize;
 pub mod p21_typing;
 pub mod p21_validator;
@@ -46,10 +51,9 @@ pub use model_json::model_json;
 
 use std::sync::OnceLock;
 
-use crate::normalize::to_parslet_compatible;
 #[cfg(not(target_arch = "wasm32"))]
 use parsanol::portable::{compile_bytecode, Program};
-use parsanol::portable::{AstArena, Grammar, PortableParser, StackDispatch};
+use parsanol::portable::{to_parslet_compatible, AstArena, Grammar, PortableParser, StackDispatch};
 
 /// The EXPRESS grammar source at edition 2 — the same .parg file the
 /// Ruby tier ships (`grammar-parg/express-grammar.parg`, serialized

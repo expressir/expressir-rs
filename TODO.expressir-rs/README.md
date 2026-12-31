@@ -320,12 +320,37 @@ model_json_string): baseline 2.53/2.95/3.43/3.41, 2.49/3.09/3.26/3.30,
 3.03–3.28 s), full pipeline **+~14%** (3.24–3.41 → 3.66–4.01 s);
 normalize is unchanged (~0.56 s) and extract is at the noise floor.
 
-`examples/parse_stage_probe` (1.8.40, best-of-3, load avg 100–112):
-arena 0.006 s, `vm_direct` 3.108 s, `parse_with_vm` 3.070 s,
-`normalize_delta` 0.587 s (rounds 0.694/0.544/0.485), `parsed_tree`
-3.657 s, `upstream_norm_total` 3.558 s — i.e. parsanol 1.8.40's own
-rewritten normalize is now slightly faster (~0.37–0.49 s) than
-expressir's (~0.49–0.69 s); left as is for now (candidate follow-up).
+`examples/parse_stage_probe` (1.8.40, un-delegated, best-of-3, load
+avg 100–112): arena 0.006 s, `vm_direct` 3.108 s, `parse_with_vm`
+3.070 s, `normalize_delta` 0.587 s (rounds 0.694/0.544/0.485),
+`parsed_tree` 3.657 s, `upstream_norm_total` 3.558 s — the single
+unpaired run suggested parsanol 1.8.40's rewritten normalize was
+faster (~0.37–0.49 s vs ~0.49–0.69 s), so the delegation below was
+implemented and A/B-measured.
+
+Normalize delegation (follow-up on the same PR): `ParsedTree` now
+calls `parsanol::portable::to_parslet_compatible` at both normalize
+sites, and `src/normalize.rs` is compiled `#[cfg(test)]` only as the
+regression oracle (its parity test now also reads
+`INCREMENTAL_EXTRA_CORPUS`). Oracle over tests/fixtures + SRL 136
+(**153 documents**): deep-equal trees and byte-equal `model_json`
+wires — no mismatch. Interleaved pre/post-delegation A/B (3 pairs,
+order alternated, best-of-3 process CPU, load avg 23–65):
+
+| metric | pre-delegation (expressir normalize) | post-delegation (upstream) |
+|---|---|---|
+| `parse_stage_probe` `normalize_delta` | 0.530 / 0.484 / 0.610 s (median 0.530) | 0.608 / 0.493 / 0.452 s (median 0.493) |
+| `corpus_bench` normalize delta | 0.39 / 0.38 / 0.50 s (median 0.39) | 0.46 / 0.54 / 0.50 s (median 0.50) |
+| `corpus_bench` full pipeline | 3.99 / 3.62 / 3.77 s (median 3.77) | 3.60 / 3.79 / 3.57 s (median 3.60) |
+
+The two normalizers are now the same key-indexed approach and measure
+**at parity**: the stage probe favors upstream by ~0.04 s median (mean
+−0.02 s), `corpus_bench` favors expressir by ~0.08 s mean, and the
+full pipeline tracks raw-parse noise (raw VM 3.25/2.97/2.94 s pre vs
+2.97/3.10/2.93 s post) — the earlier ~0.1–0.2 s expectation is not
+reproducible in the interleaved A/B. The delegation is kept for a
+single production normalize implementation (one code path;
+`normalize.rs` remains a tested oracle over 153 documents).
 
 Arena memory (`parse_stage_probe --stats`, largest file
 `mathematical_functions_schema`, 637,453 B):
@@ -375,11 +400,14 @@ What changed (expressir-rs):
   with the incremental `NormalizeCache`; edit → `parse_with_edit` +
   `normalize`), `Walker(IncrementalParser)` as the fallback when the
   VM program does not compile and on wasm32 (the VM still traps there,
-  expressir-rs#279; the wasm32 gate is unchanged).
-- `src/normalize.rs`: keys carried as their interned pool index
-  (`hash_key_index_at` / `hash_pair_indexed_at`), single-key wraps
-  stored with `store_hash_indexed_key`, key comparisons by index —
-  no key-text interning per wrap.
+  expressir-rs#279; the wasm32 gate is unchanged). `ParsedTree`
+  normalizes via `parsanol::portable::to_parslet_compatible` (the
+  delegation above) and `mod normalize` is `#[cfg(test)]`.
+- `src/normalize.rs` (test-only oracle): keys carried as their
+  interned pool index (`hash_key_index_at` / `hash_pair_indexed_at`),
+  single-key wraps stored with `store_hash_indexed_key`, key
+  comparisons by index — no key-text interning per wrap; its test also
+  gates the SRL corpus via `INCREMENTAL_EXTRA_CORPUS`.
 - `src/walk.rs`: `hash_get` reads keys through `hash_key_index_at`.
 - **1.8.40 trap found**: the borrowed raw accessors (`hash_item`,
   `array_item`, `hash_values`) now build a lazy whole-pool `legacy`

@@ -276,3 +276,22 @@ both validated: expressir-rs suites + wire byte-parity (spec fixtures
 Oracle differential: the 5 non-parsing SRL resources files fail
 identically on eeng 5.1.0 — invalid/auxiliary inputs, not regressions
 (metanorma/iso-10303#758 filed for the schema's missing head `;`).
+
+## FFI follow-up (expressir-rs #293, 2026-12-31)
+
+The C ABI (`src/ffi/c_express.rs`) exports `expr_lsp_symbols(source)`
+and `expr_lsp_rename_edits(source, path)` (wrapping
+`lsp::symbols_json` / `lsp::rename_edits_json`) beside
+`expr_lsp_inventory`. The PyO3 module (`src/ffi/py_express.rs`,
+`--features pyo3`) wraps the full C ABI: the eight former
+ctypes-only entries (`round_trip_population`, `population_wire_json`,
+`diff_population`, `type_population`,
+`validate_population_semantic`, `coverage`, `uos_xml`, `xsd_xml`) and
+the two LSP entries. `expand::write` (the wasm `concat_schema`
+export) falls back to the schema's wire-carried `source` when the host
+cannot read the `file` path (wasm32 has no filesystem) or the wire
+carries no file, so `concat_schema` works over in-memory wires built
+from the parse wire; a native caller with a missing file still
+errors. Tests: `tests/c_express_abi.rs::writer_and_lsp_entries` and
+`tests/wasm_surface.rs::concat_schema_falls_back_to_the_wire_carried_source`.
+The Python/TypeScript wrapper updates follow from this surface.

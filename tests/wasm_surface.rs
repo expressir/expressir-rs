@@ -126,3 +126,37 @@ fn xref_renders_the_eengine_report() {
     assert!(report.contains("/* Schemata: DEMO */"), "report: {report}");
     assert!(report.contains("    E.a: 'v'\n"), "report: {report}");
 }
+
+#[test]
+fn concat_schema_falls_back_to_the_wire_carried_source() {
+    let arm = "SCHEMA arm;\n  ENTITY a;\n  END_ENTITY;\nEND_SCHEMA;\n";
+    let mim = "SCHEMA mim;\n  USE FROM arm;\nEND_SCHEMA;\n";
+    let arm_wire: serde_json::Value =
+        serde_json::from_str(&wasm::wire_schema_json(arm.to_string()).expect("arm wire"))
+            .expect("arm json");
+    let mim_wire: serde_json::Value =
+        serde_json::from_str(&wasm::wire_schema_json(mim.to_string()).expect("mim wire"))
+            .expect("mim json");
+    let mut arm_schema = arm_wire["schemas"][0].clone();
+    let mut mim_schema = mim_wire["schemas"][0].clone();
+    for schema in [&mut arm_schema, &mut mim_schema] {
+        let source = schema["source"]
+            .as_str()
+            .expect("the parse wire carries the schema source");
+        assert!(source.starts_with("SCHEMA"), "source: {source}");
+        // Without a readable file (wasm32 has no host filesystem), the
+        // artifact writer embeds the wire-carried source.
+        schema
+            .as_object_mut()
+            .expect("schema object")
+            .remove("file");
+    }
+    let repository = serde_json::json!({ "schemas": [mim_schema, arm_schema] });
+    let out = wasm::concat_schema_json(repository.to_string(), "mim".to_string()).expect("concat");
+    let out: serde_json::Value = serde_json::from_str(&out).expect("result json");
+    assert_eq!(out["ids"], serde_json::json!(["arm", "mim"]), "{out}");
+    let artifact = out["artifact"].as_str().expect("artifact");
+    assert!(artifact.contains("SCHEMA arm;"), "{artifact}");
+    assert!(artifact.contains("SCHEMA mim;"), "{artifact}");
+    assert!(artifact.contains("ENTITY a;"), "{artifact}");
+}

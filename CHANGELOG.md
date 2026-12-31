@@ -11,6 +11,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Export remarks scan, P28 readers, interop, evaluator, schema compare/patch, incremental session by @[object]
 
+### Other
+
+- Release v2.5.32 by @[object]
+- Release v2.6.0 by @[object]
+
+### Added
+
+- Export remarks scan, P28 readers, interop, evaluator, schema compare/patch, incremental session by @[object]
+
 ### Added
 
 - Lsp symbols/rename C ABI, full PyO3 surface, wasm concat source fallback by @[object]

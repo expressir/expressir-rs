@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Schema inventory, format options, wasm Session, compiled-set/batch handles by @[object]
+
+### Added
+
 - Export remarks scan, P28 readers, interop, evaluator, schema compare/patch, incremental session by @[object]
 
 ### Added

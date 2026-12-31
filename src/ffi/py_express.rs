@@ -218,6 +218,122 @@ fn lsp_inventory(py: Python<'_>, source: &str) -> PyResult<String> {
     py.detach(|| Out(abi::expr_lsp_inventory(source.as_ptr())).take())
 }
 
+/// Parses an ISO-10303-21 exchange structure and re-emits it (#642).
+#[pyfunction]
+fn round_trip_population(py: Python<'_>, source: &str) -> PyResult<String> {
+    let source = cstr(source)?;
+    py.detach(|| Out(abi::expr_round_trip_population(source.as_ptr())).take())
+}
+
+/// Serializes an exchange structure to the tagged-value JSON wire (#642).
+#[pyfunction]
+fn population_wire_json(py: Python<'_>, source: &str) -> PyResult<String> {
+    let source = cstr(source)?;
+    py.detach(|| Out(abi::expr_population_json(source.as_ptr())).take())
+}
+
+/// Diffs two ISO-10303-21 exchange structures (#642).
+#[pyfunction]
+fn diff_population(py: Python<'_>, base: &str, revised: &str) -> PyResult<String> {
+    let (base, revised) = (cstr(base)?, cstr(revised)?);
+    py.detach(|| Out(abi::expr_diff_population(base.as_ptr(), revised.as_ptr())).take())
+}
+
+/// Types a population's instances against a schema wire (#642).
+#[pyfunction]
+fn type_population(
+    py: Python<'_>,
+    schema_wire: &str,
+    schema_index: i32,
+    source: &str,
+) -> PyResult<String> {
+    let (schema_wire, source) = (cstr(schema_wire)?, cstr(source)?);
+    py.detach(|| {
+        Out(abi::expr_type_population(
+            schema_wire.as_ptr(),
+            schema_index,
+            source.as_ptr(),
+        ))
+        .take()
+    })
+}
+
+/// Validates a population against a schema wire (clause 12 semantics, #642).
+#[pyfunction]
+fn validate_population_semantic(
+    py: Python<'_>,
+    schema_wire: &str,
+    schema_index: i32,
+    source: &str,
+) -> PyResult<String> {
+    let (schema_wire, source) = (cstr(schema_wire)?, cstr(source)?);
+    py.detach(|| {
+        Out(abi::expr_validate_population_semantic(
+            schema_wire.as_ptr(),
+            schema_index,
+            source.as_ptr(),
+        ))
+        .take()
+    })
+}
+
+/// The documentation-coverage report (#644).
+#[pyfunction]
+fn coverage(py: Python<'_>, wire_json: &str, skip_types_json: &str) -> PyResult<String> {
+    let (wire_json, skip_types_json) = (cstr(wire_json)?, cstr(skip_types_json)?);
+    py.detach(|| {
+        Out(abi::expr_coverage(
+            wire_json.as_ptr(),
+            skip_types_json.as_ptr(),
+        ))
+        .take()
+    })
+}
+
+/// The clause 9 uos document writer (#640).
+#[pyfunction]
+fn uos_xml(
+    py: Python<'_>,
+    population_json: &str,
+    schema_json: &str,
+    options_json: &str,
+) -> PyResult<String> {
+    let (population_json, schema_json, options_json) = (
+        cstr(population_json)?,
+        cstr(schema_json)?,
+        cstr(options_json)?,
+    );
+    py.detach(|| {
+        Out(abi::expr_uos_xml(
+            population_json.as_ptr(),
+            schema_json.as_ptr(),
+            options_json.as_ptr(),
+        ))
+        .take()
+    })
+}
+
+/// The EXPRESS-to-XML-Schema writer (#641).
+#[pyfunction]
+fn xsd_xml(py: Python<'_>, schema_json: &str) -> PyResult<String> {
+    let schema_json = cstr(schema_json)?;
+    py.detach(|| Out(abi::expr_xsd_xml(schema_json.as_ptr())).take())
+}
+
+/// The LSP document-symbol rows (#646).
+#[pyfunction]
+fn lsp_symbols(py: Python<'_>, source: &str) -> PyResult<String> {
+    let source = cstr(source)?;
+    py.detach(|| Out(abi::expr_lsp_symbols(source.as_ptr())).take())
+}
+
+/// The LSP rename edit rows (#646).
+#[pyfunction]
+fn lsp_rename_edits(py: Python<'_>, source: &str, path: &str) -> PyResult<String> {
+    let (source, path) = (cstr(source)?, cstr(path)?);
+    py.detach(|| Out(abi::expr_lsp_rename_edits(source.as_ptr(), path.as_ptr())).take())
+}
+
 /// `expressir._native`: every function is JSON in / JSON out (or text),
 /// raising `RuntimeError` with the engine's message on failure.
 #[pymodule(name = "_native")]
@@ -237,5 +353,15 @@ fn expressir_native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(xref, m)?)?;
     m.add_function(wrap_pyfunction!(scan_ascii, m)?)?;
     m.add_function(wrap_pyfunction!(lsp_inventory, m)?)?;
+    m.add_function(wrap_pyfunction!(round_trip_population, m)?)?;
+    m.add_function(wrap_pyfunction!(population_wire_json, m)?)?;
+    m.add_function(wrap_pyfunction!(diff_population, m)?)?;
+    m.add_function(wrap_pyfunction!(type_population, m)?)?;
+    m.add_function(wrap_pyfunction!(validate_population_semantic, m)?)?;
+    m.add_function(wrap_pyfunction!(coverage, m)?)?;
+    m.add_function(wrap_pyfunction!(uos_xml, m)?)?;
+    m.add_function(wrap_pyfunction!(xsd_xml, m)?)?;
+    m.add_function(wrap_pyfunction!(lsp_symbols, m)?)?;
+    m.add_function(wrap_pyfunction!(lsp_rename_edits, m)?)?;
     Ok(())
 }

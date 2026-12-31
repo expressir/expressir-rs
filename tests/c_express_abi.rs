@@ -197,6 +197,31 @@ fn writer_and_lsp_entries() {
         inventory.contains("\"base_path\""),
         "inventory: {inventory}"
     );
+
+    let symbols = take(abi::expr_lsp_symbols(feed(source).as_ptr()));
+    let rows: serde_json::Value = serde_json::from_str(&symbols).expect("symbols json");
+    let names: Vec<&str> = rows
+        .as_array()
+        .expect("symbol rows")
+        .iter()
+        .map(|row| row["name"].as_str().expect("symbol name"))
+        .collect();
+    assert_eq!(names, ["demo", "base", "sub"], "symbols: {symbols}");
+
+    let edits = take(abi::expr_lsp_rename_edits(
+        feed(source).as_ptr(),
+        feed("document.exp.demo.base").as_ptr(),
+    ));
+    let edit_rows: serde_json::Value = serde_json::from_str(&edits).expect("edits json");
+    assert_eq!(
+        edit_rows.as_array().expect("edit rows").len(),
+        2,
+        "the declaration + the subtype reference: {edits}"
+    );
+
+    // The NULL contract covers both new LSP entries.
+    assert!(abi::expr_lsp_symbols(std::ptr::null()).is_null());
+    assert!(abi::expr_lsp_rename_edits(feed(source).as_ptr(), std::ptr::null()).is_null());
 }
 
 #[test]

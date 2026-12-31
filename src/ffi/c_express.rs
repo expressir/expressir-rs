@@ -456,6 +456,40 @@ pub extern "C" fn expr_lsp_inventory(source: *const c_char) -> *mut c_char {
     }
 }
 
+/// The LSP document-symbol rows (#646): a document source in, the
+/// symbol rows out.
+#[no_mangle]
+pub extern "C" fn expr_lsp_symbols(source: *const c_char) -> *mut c_char {
+    let Some(source) = input(source) else {
+        set_error("source is NULL");
+        return std::ptr::null_mut();
+    };
+    match crate::lsp::symbols_json(&source) {
+        Ok(json) => out(json),
+        Err(err) => {
+            set_error(&err);
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// The LSP rename edit rows (#646): a document source and a
+/// declaration path in, the edit rows out.
+#[no_mangle]
+pub extern "C" fn expr_lsp_rename_edits(source: *const c_char, path: *const c_char) -> *mut c_char {
+    let (Some(source), Some(path)) = (input(source), input(path)) else {
+        set_error("source or path is NULL");
+        return std::ptr::null_mut();
+    };
+    match crate::lsp::rename_edits_json(&source, &path) {
+        Ok(json) => out(json),
+        Err(err) => {
+            set_error(&err);
+            std::ptr::null_mut()
+        }
+    }
+}
+
 /// Frees a string returned by any `expr_*` function.
 ///
 /// # Safety

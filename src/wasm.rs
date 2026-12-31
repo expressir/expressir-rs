@@ -415,8 +415,10 @@ mod bindings {
 /// The interface closure of `root_id` over a resolved repository wire,
 /// plus the concatenated-artifact text — the closure sections embed the
 /// files the wire names, so this form is for in-memory wires whose
-/// `file` entries are readable at the caller (#636). Returns the ids
-/// and the artifact as JSON `{ "ids": [...], "artifact": "..." }`.
+/// `file` entries are readable at the caller (#636). A wire carrying
+/// each schema's inline `source` (the parse wire does) embeds that
+/// text instead when the host cannot read files (wasm32). Returns the
+/// ids and the artifact as JSON `{ "ids": [...], "artifact": "..." }`.
 pub fn concat_schema_json(repository_wire: String, root_id: String) -> Result<String, String> {
     let wire: serde_json::Value =
         serde_json::from_str(&repository_wire).map_err(|e| format!("wire json: {e}"))?;

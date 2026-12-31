@@ -32,6 +32,9 @@ pub struct Section {
     pub id: String,
     pub file: Option<String>,
     pub version: Option<String>,
+    /// The schema's source text carried by the model wire, when present
+    /// (the inline fallback for hosts without a filesystem, e.g. wasm32).
+    pub source: Option<String>,
 }
 
 /// The interface closure of `root_id`, deduplicated by lowercased name
@@ -96,6 +99,7 @@ pub fn closure(root_id: &str, repository: &Value) -> Vec<Section> {
                 .and_then(|v| v.get("value"))
                 .and_then(Value::as_str)
                 .map(str::to_string),
+            source: s.get("source").and_then(Value::as_str).map(str::to_string),
         })
         .collect()
 }
@@ -131,13 +135,23 @@ pub fn write(schemas: &[Section]) -> Result<String, String> {
             schema.file.as_deref().unwrap_or("")
         ));
         out.push_str("--\n");
-        let Some(file) = &schema.file else {
-            return Err(format!("schema {} carries no file to embed", schema.id));
+        let text = match &schema.file {
+            Some(file) => match std::fs::read_to_string(file) {
+                Ok(text) => text,
+                // wasm32 has no host filesystem: fall back to the source
+                // text the wire carries for the schema.
+                Err(e) if e.kind() == std::io::ErrorKind::Unsupported => match &schema.source {
+                    Some(source) => source.clone(),
+                    None => return Err(format!("{file}: {e}")),
+                },
+                Err(e) => return Err(format!("{file}: {e}")),
+            },
+            None => match &schema.source {
+                Some(source) => source.clone(),
+                None => return Err(format!("schema {} carries no file to embed", schema.id)),
+            },
         };
-        match std::fs::read_to_string(file) {
-            Ok(text) => out.push_str(&text),
-            Err(e) => return Err(format!("{file}: {e}")),
-        }
+        out.push_str(&text);
         out.push('\n');
         out.push('\n');
     }
@@ -195,11 +209,69 @@ mod tests {
             id: "a".into(),
             file: Some(file.display().to_string()),
             version: Some("1".into()),
+            source: None,
         }];
         let out = write(&sections).unwrap();
         assert!(out.contains("1 Schemata for Concatenated File"));
         assert!(out.contains("-- A ("));
         assert!(out.contains("SCHEMA a;\nEND_SCHEMA;\n"));
+    }
+
+    #[test]
+    fn closure_carries_the_inline_source() {
+        let repository = json!({
+            "schemas": [
+                { "id": "mim", "file": "/x/mim.exp",
+                  "source": "SCHEMA mim;\n  USE FROM arm;\nEND_SCHEMA;\n",
+                  "interfaces": [
+                    { "schema": { "_class": "Expressir::Model::References::SimpleReference", "id": "arm" } } ] },
+                { "id": "arm", "file": "/x/arm.exp",
+                  "source": "SCHEMA arm;\nEND_SCHEMA;\n", "interfaces": [] }
+            ]
+        });
+        let sections = closure("mim", &repository);
+        let sources: Vec<Option<&str>> = sections.iter().map(|s| s.source.as_deref()).collect();
+        assert_eq!(
+            sources,
+            [
+                Some("SCHEMA arm;\nEND_SCHEMA;\n"),
+                Some("SCHEMA mim;\n  USE FROM arm;\nEND_SCHEMA;\n"),
+            ]
+        );
+    }
+
+    #[test]
+    fn writer_embeds_the_inline_source_without_a_file() {
+        let sections = vec![
+            Section {
+                id: "a".into(),
+                file: None,
+                version: None,
+                source: Some("SCHEMA a;\nEND_SCHEMA;\n".into()),
+            },
+            Section {
+                id: "b".into(),
+                file: None,
+                version: None,
+                source: Some("SCHEMA b;\nEND_SCHEMA;\n".into()),
+            },
+        ];
+        let out = write(&sections).unwrap();
+        assert!(out.contains("-- A ()"), "{out}");
+        assert!(out.contains("SCHEMA a;\nEND_SCHEMA;\n"));
+        assert!(out.contains("SCHEMA b;\nEND_SCHEMA;\n"));
+    }
+
+    #[test]
+    fn writer_errors_without_file_or_source() {
+        let sections = vec![Section {
+            id: "a".into(),
+            file: None,
+            version: None,
+            source: None,
+        }];
+        let err = write(&sections).unwrap_err();
+        assert!(err.contains("schema a carries no file to embed"), "{err}");
     }
 }
 

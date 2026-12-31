@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Full walker parse for Session on wasm32 (no Instant in incremental cache) by @[object]
+
+### Other
+
+- Release v2.5.35 by @[object]
+- Pin wasm-pack v0.15.2 for the TS vendor build by @[object]
+
 ### Other
 
 - Pin wasm-pack v0.15.2 for the TS vendor build by @[object]

@@ -283,10 +283,13 @@ impl ParsedTree {
 /// keyed by raw arena node identity, so both the parse and the
 /// normalize step skip the untouched regions. The EXPRESS grammar
 /// compiles to a reusable program (no lookbehind, word-boundary, LR
-/// run or host callbacks). Where the VM program does not compile, and
-/// on wasm32 (the VM traps there, expressir-rs#279), the session
-/// falls back to the incremental walker
-/// ([`parsanol::IncrementalParser`]).
+/// run or host callbacks). Where the VM program does not compile, the
+/// session falls back to the incremental walker
+/// ([`parsanol::IncrementalParser`]). On wasm32 the session instead
+/// re-parses the full source per edit through [`ParsedTree::parse`]:
+/// parsanol's incremental cache compaction calls `std::time::Instant`
+/// (panics on wasm32-unknown-unknown, "time not implemented on this
+/// platform"), which trapped the wasm `Session` on construction.
 ///
 /// The session holds the source the tree currently reflects. After a
 /// failed edit the session has no tree and the next edit runs a full
@@ -315,8 +318,17 @@ pub enum EditOutcome {
 enum SessionBackend {
     #[cfg(not(target_arch = "wasm32"))]
     Vm(Box<parsanol::portable::bytecode::VmSession>),
+    #[cfg(not(target_arch = "wasm32"))]
     Walker {
         parser: Box<parsanol::IncrementalParser<'static>>,
+        arena: Box<AstArena>,
+        root: Option<parsanol::portable::AstNode>,
+    },
+    /// wasm32: full walker re-parse per edit (the incremental walker's
+    /// cache compaction needs `std::time::Instant`, absent on
+    /// wasm32-unknown-unknown).
+    #[cfg(target_arch = "wasm32")]
+    Full {
         arena: Box<AstArena>,
         root: Option<parsanol::portable::AstNode>,
     },
@@ -337,19 +349,33 @@ impl IncrementalSession {
                 source: source.to_string(),
             });
         }
-        let mut parser = parsanol::IncrementalParser::owned(grammar().clone());
-        let mut arena = Box::new(AstArena::for_input(source.len()));
-        arena.set_input(source.to_string());
-        let raw = parser.parse(source, arena.as_mut())?;
-        let root = to_parslet_compatible(&raw, arena.as_mut(), source);
-        Ok(Self {
-            backend: SessionBackend::Walker {
-                parser: Box::new(parser),
-                arena,
-                root: Some(root),
-            },
-            source: source.to_string(),
-        })
+        #[cfg(target_arch = "wasm32")]
+        {
+            let tree = ParsedTree::parse(source)?;
+            return Ok(Self {
+                backend: SessionBackend::Full {
+                    arena: tree.arena,
+                    root: Some(tree.root),
+                },
+                source: source.to_string(),
+            });
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let mut parser = parsanol::IncrementalParser::owned(grammar().clone());
+            let mut arena = Box::new(AstArena::for_input(source.len()));
+            arena.set_input(source.to_string());
+            let raw = parser.parse(source, arena.as_mut())?;
+            let root = to_parslet_compatible(&raw, arena.as_mut(), source);
+            Ok(Self {
+                backend: SessionBackend::Walker {
+                    parser: Box::new(parser),
+                    arena,
+                    root: Some(root),
+                },
+                source: source.to_string(),
+            })
+        }
     }
 
     /// The text the session's tree currently reflects.
@@ -362,7 +388,10 @@ impl IncrementalSession {
         match &self.backend {
             #[cfg(not(target_arch = "wasm32"))]
             SessionBackend::Vm(vm) => vm.has_tree(),
+            #[cfg(not(target_arch = "wasm32"))]
             SessionBackend::Walker { root, .. } => root.is_some(),
+            #[cfg(target_arch = "wasm32")]
+            SessionBackend::Full { root, .. } => root.is_some(),
         }
     }
 
@@ -381,6 +410,8 @@ impl IncrementalSession {
         new_length: usize,
         new_source: &str,
     ) -> Result<(), parsanol::portable::ParseError> {
+        #[cfg(target_arch = "wasm32")]
+        let _ = (offset, old_length, new_length);
         let outcome = match &mut self.backend {
             #[cfg(not(target_arch = "wasm32"))]
             SessionBackend::Vm(vm) => {
@@ -398,6 +429,7 @@ impl IncrementalSession {
                     vm.normalize(new_source);
                 })
             }
+            #[cfg(not(target_arch = "wasm32"))]
             SessionBackend::Walker {
                 parser,
                 arena,
@@ -426,6 +458,18 @@ impl IncrementalSession {
                     }
                 }
             }
+            #[cfg(target_arch = "wasm32")]
+            SessionBackend::Full { arena, root } => match ParsedTree::parse(new_source) {
+                Ok(tree) => {
+                    *arena = tree.arena;
+                    *root = Some(tree.root);
+                    Ok(())
+                }
+                Err(error) => {
+                    *root = None;
+                    Err(error)
+                }
+            },
         };
         self.source = new_source.to_string();
         outcome
@@ -478,7 +522,10 @@ impl IncrementalSession {
         match &self.backend {
             #[cfg(not(target_arch = "wasm32"))]
             SessionBackend::Vm(vm) => vm.normalized_root(),
+            #[cfg(not(target_arch = "wasm32"))]
             SessionBackend::Walker { root, .. } => root.as_ref(),
+            #[cfg(target_arch = "wasm32")]
+            SessionBackend::Full { root, .. } => root.as_ref(),
         }
     }
 
@@ -487,7 +534,10 @@ impl IncrementalSession {
         match &self.backend {
             #[cfg(not(target_arch = "wasm32"))]
             SessionBackend::Vm(vm) => vm.normalized_root().map(|_| vm.arena()),
+            #[cfg(not(target_arch = "wasm32"))]
             SessionBackend::Walker { arena, root, .. } => root.as_ref().map(|_| arena.as_ref()),
+            #[cfg(target_arch = "wasm32")]
+            SessionBackend::Full { arena, root } => root.as_ref().map(|_| arena.as_ref()),
         }
     }
 

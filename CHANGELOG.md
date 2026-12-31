@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Other
+
+- Incremental wire splice across edits (rs#1212) ([#318](https://github.com/expressir/expressir-rs/pull/318)) by @[object]
+
 ### Added
 
 - C ABI header, Dockerfile, Homebrew formula, docs (rs#314) by @[object]

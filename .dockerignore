@@ -1,0 +1,25 @@
+# Build context for the expressir image (expressir-rs#314): the
+# Dockerfile copies only Cargo.toml, Cargo.lock, build.rs, src/,
+# assets/ (embedded grammar tables), and include/expressir.h.
+target/
+.git/
+.github/
+.gitignore
+.gitattributes
+.dockerignore
+.claude/
+TODO.expressir-rs/
+tests/
+examples/
+docs/
+packaging/
+scripts/
+Rakefile
+Gemfile
+bench_from_file.rb
+CHANGELOG.md
+README.md
+CONTRIBUTING.md
+release-plz.toml
+typos.toml
+.typos.toml

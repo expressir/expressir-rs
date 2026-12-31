@@ -1,0 +1,34 @@
+# cbindgen configuration for include/expressir.h (expressir-rs#314).
+#
+# Regenerate the checked-in C header with scripts/gen_c_header.sh (it
+# runs cbindgen with this config and then the drift gate in
+# tests/c_abi_header.rs). cbindgen 0.29.0 produced the committed header;
+# the Rust drift test needs no cbindgen so CI catches a stale header.
+language = "C"
+include_guard = "EXPRESSIR_H"
+style = "both"
+cpp_compat = true
+documentation_style = "c99"
+no_includes = true
+sys_includes = ["stdint.h", "stddef.h"]
+header = """/*
+ * expressir.h — the stable C ABI of the expressir Rust engine.
+ *
+ * Generated from src/ffi/c_express.rs by cbindgen (cbindgen.toml).
+ * Do not edit by hand: run scripts/gen_c_header.sh after changing the
+ * C ABI; `cargo test --test c_abi_header` fails when the header drifts.
+ *
+ * ABI contract:
+ *  - String results are JSON (or text) allocated by the engine and must
+ *    be released with expr_string_free().
+ *  - On failure the functions return NULL and expr_last_error() holds
+ *    the message until the next call on the same thread.
+ *  - Handle pointers (ExprSession, ExprSet, ExprBatch) are opaque; release
+ *    them with their *_free function. NULL and already-freed handles
+ *    are ignored by *_free; any other use sets the error and fails.
+ */"""
+
+# ABI entry points only: FORMAT_VERSION is the compiled-set header
+# constant (src/compiled_set.rs), not a C symbol.
+[export]
+exclude = ["FORMAT_VERSION"]

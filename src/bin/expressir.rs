@@ -7,6 +7,8 @@
 //! - `parse <file>`      — the model-hash wire (JSON)
 //! - `format <file>`     — the rendered EXPRESS text
 //! - `check <file>`      — the checker findings (JSON)
+//! - `check-sarif <f>`   — the SARIF 2.1.0 report for the findings
+//! - `receipt <f>...`    — a clause-cited validation receipt (canonical JSON)
 //! - `resolve <file>`    — the resolved wire (JSON)
 //! - `lsp-symbols <f>`   — the document-symbol rows (JSON)
 //! - `lsp-inventory <f>` — the navigation inventory (JSON)
@@ -98,6 +100,68 @@ fn run(args: &[String]) -> Result<String, String> {
                 })
                 .collect();
             serde_json::to_string(&rows).map_err(|e| format!("json: {e}"))
+        }
+        "check-sarif" => {
+            let path = input_path(rest, 0)?;
+            let source = read_input(path)?;
+            let key = if path == "-" { "stdin.exp" } else { path };
+            let tree = expressir::ParsedTree::parse(&source)
+                .map_err(|e| format!("parse failed at {e:?}"))?;
+            let mut wire = tree
+                .to_model_json(key)
+                .map_err(|e| format!("wire failed: {e:?}"))?;
+            let dialect = rest
+                .get(1)
+                .filter(|d| !d.starts_with('-'))
+                .map(String::as_str);
+            let mut sources = serde_json::Map::new();
+            sources.insert(key.to_string(), serde_json::Value::String(source));
+            let options = expressir::sarif::SarifOptions {
+                tool_version: None,
+                cwd: None,
+                sources: Some(serde_json::Value::Object(sources)),
+                pretty: true,
+            };
+            expressir::sarif::check_sarif_for_wire_json(&mut wire, dialect, &options, false)
+        }
+        "receipt" => {
+            let mut dialect: Option<String> = None;
+            let mut paths: Vec<String> = Vec::new();
+            let mut index = 0;
+            while index < rest.len() {
+                if rest[index] == "--dialect" {
+                    let value = rest
+                        .get(index + 1)
+                        .ok_or("--dialect needs a value".to_string())?;
+                    dialect = Some(value.clone());
+                    index += 2;
+                } else {
+                    paths.push(rest[index].clone());
+                    index += 1;
+                }
+            }
+            if paths.is_empty() {
+                return Err("receipt needs at least one EXPRESS file".to_string());
+            }
+            let cwd = std::env::current_dir()
+                .ok()
+                .map(|p| p.to_string_lossy().into_owned());
+            let mut files = Vec::new();
+            for path in &paths {
+                let source = read_input(path)?;
+                let recorded = if path == "-" {
+                    "stdin.exp".to_string()
+                } else {
+                    expressir::receipt::display_path_for(path, cwd.as_deref())
+                };
+                files.push(serde_json::json!({ "path": recorded, "source": source }));
+            }
+            let mut input = serde_json::Map::new();
+            input.insert("files".into(), serde_json::Value::Array(files));
+            if let Some(dialect) = dialect {
+                input.insert("dialect".into(), serde_json::Value::String(dialect));
+            }
+            expressir::receipt::build_receipt_json(&serde_json::Value::Object(input).to_string())
         }
         "resolve" => {
             let mut wire = wire_of(input_path(rest, 0)?)?;
@@ -202,6 +266,9 @@ COMMANDS:
     format <input>           the rendered EXPRESS text
     format-stripped <input>  the text without remarks
     check <input> [dialect]  the checker findings (JSON)
+    check-sarif <input> [d]  the SARIF 2.1.0 report for the findings
+    receipt <input>...       a clause-cited validation receipt (canonical JSON;
+                             --dialect D selects the ISO 10303-11 edition)
     resolve <input>          the resolved wire with _gate_fills (JSON)
     lsp-symbols <input>      the document-symbol rows (JSON)
     lsp-inventory <input>    the navigation inventory (JSON)

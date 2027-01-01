@@ -79,6 +79,31 @@ exports — is available on every tier. See
 [docs/distribution.md](docs/distribution.md#shacl-json-ld-and-vertical-profiles)
 for the boundary and the per-tier surface.
 
+## SARIF, validation receipts and the orchestration boundary
+
+`src/sarif.rs` ports `Expressir::Express::CheckSarif` (SARIF 2.1.0 for
+checker findings, with schema-fallback or offending-node regions) and
+`src/receipt.rs` ports `Expressir::ValidationReceipt` (canonical JSON,
+digest, clause-cited findings, summary, verification). Both are
+byte-for-byte compatible with the Ruby implementations
+(`tests/check_sarif.rs`, `tests/receipt_parity.rs` goldens plus live
+Ruby parity with `EXPRESSIR_DIR`) and exposed on the C ABI
+(`expr_check_sarif`, `expr_receipt_canonical`, `expr_receipt_digest`,
+`expr_receipt_build`, `expr_receipt_signature_bytes`,
+`expr_receipt_attach_signature`, `expr_receipt_verify`), the PyO3
+module, the wasm surface and the CLI (`check-sarif`, `receipt`).
+
+Ed25519 signing stays at the host crypto boundary — the core adds no
+crypto dependency. `receipt_signature_bytes` returns the exact
+canonical bytes an Ed25519 signature covers; `receipt_attach_signature`
+attaches `{"alg": "ed25519", "value": "<base64>"}`; `receipt_verify`
+takes the host's `signature_valid` verdict and performs every other
+check. Orchestration surfaces — `doctor`, LER packages, manifests, the
+SMRL XML index, changes import, the workspace-manifest receipt and the
+GitHub Action — stay CLI/Ruby surfaces. See
+[docs/distribution.md](docs/distribution.md#sarif-validation-receipts-and-the-orchestration-boundary)
+for the per-tier capability matrix.
+
 The Ruby builder quirks that are observable in the wire shape are
 mirrored deliberately and documented in code — see the parity spec in
 the expressir repository (`parser_core_parity_spec`).
@@ -99,7 +124,7 @@ artifacts:
 
 - `expressir` CLI binary (`cargo build --release --bin expressir` /
   `cargo install expressir --locked` from crates.io)
-- C ABI header `include/expressir.h` (61 `expr_*` functions, opaque
+- C ABI header `include/expressir.h` (68 `expr_*` functions, opaque
   `ExprSession`/`ExprSet`/`ExprBatch` handles), generated with cbindgen
   via `scripts/gen_c_header.sh` and gated by `cargo test --test c_abi_header`
 - container image `ghcr.io/expressir/expressir-rs` (linux/amd64 +

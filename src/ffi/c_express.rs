@@ -251,6 +251,184 @@ pub extern "C" fn expr_resolve(wire_json: *const c_char) -> *mut c_char {
     out(wire.to_string())
 }
 
+/// Renders the checker findings over a wire as a SARIF 2.1.0 document
+/// — the ruby `Express::CheckSarif` / `validate check --format sarif`
+/// (expressir#1102). `findings_json` NULL runs the core checker over
+/// `wire_json` (using `dialect`, nullable); otherwise it is the finding
+/// array to render. `options_json` NULL, empty, or a JSON object:
+/// `tool_version` (default the engine version), `cwd` (the artifact URI
+/// base, default the process working directory), `sources` (object
+/// mapping each schema `file` path to its source text — supplies the
+/// regions), `pretty` (boolean, default true) and `node_regions`
+/// (boolean, default false: attach the checker's offending nodes when
+/// running the checker).
+#[no_mangle]
+pub extern "C" fn expr_check_sarif(
+    wire_json: *const c_char,
+    findings_json: *const c_char,
+    options_json: *const c_char,
+    dialect: *const c_char,
+) -> *mut c_char {
+    let Some(wire_json) = input(wire_json) else {
+        set_error("wire_json is NULL");
+        return std::ptr::null_mut();
+    };
+    let wire: Wire = match serde_json::from_str(&wire_json) {
+        Ok(value) => value,
+        Err(err) => {
+            set_error(&format!("wire json: {err}"));
+            return std::ptr::null_mut();
+        }
+    };
+    let findings = input(findings_json);
+    let options = input(options_json);
+    let dialect = input(dialect);
+    match crate::sarif::check_sarif_request(
+        wire,
+        findings.as_deref(),
+        options.as_deref(),
+        dialect.as_deref(),
+    ) {
+        Ok(text) => out(text),
+        Err(err) => {
+            set_error(&err);
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// Canonical JSON of any JSON value — the ruby `Receipt.generate` /
+/// `ValidationReceipt.canonical_json` (expressir#1102): recursively
+/// sorted object keys, UTF-8, compact separators.
+#[no_mangle]
+pub extern "C" fn expr_receipt_canonical(value_json: *const c_char) -> *mut c_char {
+    let Some(value_json) = input(value_json) else {
+        set_error("value_json is NULL");
+        return std::ptr::null_mut();
+    };
+    match crate::receipt::canonical_json_text(&value_json) {
+        Ok(text) => out(text),
+        Err(err) => {
+            set_error(&err);
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// SHA-256 hex of the canonical JSON — the ruby
+/// `ValidationReceipt.digest_for` over a JSON value (object keys are
+/// sorted before hashing).
+#[no_mangle]
+pub extern "C" fn expr_receipt_digest(value_json: *const c_char) -> *mut c_char {
+    let Some(value_json) = input(value_json) else {
+        set_error("value_json is NULL");
+        return std::ptr::null_mut();
+    };
+    match crate::receipt::digest_for_text(&value_json) {
+        Ok(text) => out(text),
+        Err(err) => {
+            set_error(&err);
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// Builds a clause-cited validation receipt — the ruby
+/// `ValidationReceipt.generate` (expressir#1102). `input_json` is
+/// `{files: [{path, source}] | {path: source}, dialect?, tool_version?,
+/// grammar_digest?, generated_at?}`; returns the canonical receipt JSON
+/// with `receipt_digest`. Ed25519 signing is the host's step over
+/// [`expr_receipt_signature_bytes`].
+#[no_mangle]
+pub extern "C" fn expr_receipt_build(input_json: *const c_char) -> *mut c_char {
+    let Some(input_json) = input(input_json) else {
+        set_error("input_json is NULL");
+        return std::ptr::null_mut();
+    };
+    match crate::receipt::build_receipt_json(&input_json) {
+        Ok(text) => out(text),
+        Err(err) => {
+            set_error(&err);
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// The exact canonical bytes an Ed25519 signature covers: the canonical
+/// receipt without `signature` (including `receipt_digest`).
+#[no_mangle]
+pub extern "C" fn expr_receipt_signature_bytes(receipt_json: *const c_char) -> *mut c_char {
+    let Some(receipt_json) = input(receipt_json) else {
+        set_error("receipt_json is NULL");
+        return std::ptr::null_mut();
+    };
+    let receipt: Wire = match serde_json::from_str(&receipt_json) {
+        Ok(value) => value,
+        Err(err) => {
+            set_error(&format!("receipt json: {err}"));
+            return std::ptr::null_mut();
+        }
+    };
+    match crate::receipt::signature_bytes(&receipt) {
+        Ok(text) => out(text),
+        Err(err) => {
+            set_error(&err);
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// Attaches a signature `{alg, value}` (base64) to a receipt and
+/// returns the signed receipt as canonical JSON — the ruby
+/// `ValidationReceipt::Builder#sign_payload` output.
+#[no_mangle]
+pub extern "C" fn expr_receipt_attach_signature(
+    receipt_json: *const c_char,
+    alg: *const c_char,
+    value: *const c_char,
+) -> *mut c_char {
+    let (Some(receipt_json), Some(alg), Some(value)) =
+        (input(receipt_json), input(alg), input(value))
+    else {
+        set_error("receipt_json, alg or value is NULL");
+        return std::ptr::null_mut();
+    };
+    match crate::receipt::attach_signature_json(&receipt_json, &alg, &value) {
+        Ok(text) => out(text),
+        Err(err) => {
+            set_error(&err);
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// Verifies a receipt — the ruby `ValidationReceipt.verify_json` minus
+/// the Ed25519 cryptography (expressir#1102). `options_json` NULL,
+/// empty, or `{files?: [{path, source}] | {path: source},
+/// verify_signature?: bool, signature_valid?: bool, cwd?: string}`;
+/// `signature_valid` is the host's Ed25519 verdict over the canonical
+/// receipt and absent leaves a signed receipt at `missing_key`, like
+/// the ruby no-key path. Returns the verification report as canonical
+/// JSON (`{verified, checks, errors}`).
+#[no_mangle]
+pub extern "C" fn expr_receipt_verify(
+    receipt_json: *const c_char,
+    options_json: *const c_char,
+) -> *mut c_char {
+    let Some(receipt_json) = input(receipt_json) else {
+        set_error("receipt_json is NULL");
+        return std::ptr::null_mut();
+    };
+    let options = input(options_json);
+    match crate::receipt::verify_receipt_json(&receipt_json, options.as_deref()) {
+        Ok(text) => out(text),
+        Err(err) => {
+            set_error(&err);
+            std::ptr::null_mut()
+        }
+    }
+}
+
 /// Parses an ISO-10303-21 exchange structure and re-emits it (#642):
 /// the parse → write round trip through the full value model. Returns
 /// the canonical text, or NULL with the error slot set.

@@ -161,3 +161,10 @@ jobs:
       # the corpus.
       - run: |
           RUST_MIN_STACK=67108864 EXPRESSIR_DIR=$PWD/expressir cargo test --release --test interop_parity
+      # SARIF 2.1.0 and clause-cited validation receipts (#1102): the
+      # golden gates run in `cargo test`; these replay the ruby lane
+      # live (including the Ed25519 signing boundary).
+      - run: |
+          EXPRESSIR_DIR=$PWD/expressir cargo test --release --test check_sarif
+      - run: |
+          EXPRESSIR_DIR=$PWD/expressir cargo test --release --test receipt_parity

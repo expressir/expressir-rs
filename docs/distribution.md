@@ -8,7 +8,7 @@ published container image, and the Homebrew formula.
 | --- | --- | --- |
 | CLI binary | crates.io (`cargo install expressir --locked`), `src/bin/expressir.rs` | `cargo test --test cli_binary` |
 | Container image | `ghcr.io/expressir/expressir-rs` (tags `<version>`, `<major>.<minor>`, `latest`; linux/amd64 + linux/arm64) | `.github/workflows/distribution.yml`, `scripts/container_smoke_test.sh` |
-| C ABI header | `include/expressir.h` (61 `expr_*` functions); `/usr/local/include/expressir.h` in the image | `cargo test --test c_abi_header` |
+| C ABI header | `include/expressir.h` (68 `expr_*` functions); `/usr/local/include/expressir.h` in the image | `cargo test --test c_abi_header` |
 | C ABI cdylib | `cargo build --release --lib`; `/usr/local/lib/libexpressir.so` in the image | `cargo test --test c_express_abi` |
 | Homebrew formula | tap `expressir/tap` (`expressir/homebrew-tap`, `Formula/expressir.rb`), GitHub release asset `expressir.rb`, in-tree template `packaging/homebrew/expressir.rb` | `scripts/update_homebrew_formula.sh --check`, `brew style`, `brew install` + `brew test` smoke on macOS and Linux in `distribution.yml` |
 | Release binaries | GitHub release assets for the legacy `v0.x` tag line only | `binaries` job in `.github/workflows/release.yml` |
@@ -119,6 +119,9 @@ expressir parse <input>            the model-hash wire (JSON)
 expressir format <input>           the rendered EXPRESS text
 expressir format-stripped <input>  the text without remarks
 expressir check <input> [dialect]  the checker findings (JSON)
+expressir check-sarif <input> [d]  the SARIF 2.1.0 report for the findings
+expressir receipt <input>...       a clause-cited validation receipt (canonical JSON;
+                                   --dialect D selects the ISO 10303-11 edition)
 expressir resolve <input>          the resolved wire with _gate_fills (JSON)
 expressir lsp-symbols <input>      the document-symbol rows (JSON)
 expressir lsp-inventory <input>    the navigation inventory (JSON)
@@ -149,7 +152,7 @@ container image, and the Homebrew formula.
 ## C ABI and header
 
 `include/expressir.h` declares the stable JSON-in/JSON-out C ABI
-(expressir#620) exported from `src/ffi/c_express.rs`: all 61 `expr_*`
+(expressir#620) exported from `src/ffi/c_express.rs`: all 68 `expr_*`
 entry points, the `ExprSession`, `ExprSet`, and `ExprBatch` opaque
 handle types, `expr_string_free`, and `expr_last_error`. The header
 also carries the error contract:
@@ -416,6 +419,108 @@ errors (with a fake etassia executable on unix); `RUST_MIN_STACK=67108864
 EXPRESSIR_DIR=<expressir checkout> cargo test --test interop_parity`
 replays entity, schema and page documents against the Ruby lane over
 every `.exp` fixture in the corpus.
+
+## SARIF, validation receipts and the orchestration boundary
+
+expressir#1102 closes the remaining CLI/Ruby-only surface gap by moving
+the core-appropriate serialization into the Rust core and documenting
+the rest as CLI/Ruby orchestration over core primitives:
+
+| Capability | Tier placement | Rust core (`src/`) | C ABI | PyO3 / wasm | CLI binary | Ruby/CLI orchestration |
+| --- | --- | --- | --- | --- | --- | --- |
+| SARIF 2.1.0 report of checker findings | Core API | `sarif::{check_sarif, check_sarif_for_wire, check_sarif_json}` ports `Expressir::Express::CheckSarif` | `expr_check_sarif` | PyO3 `check_sarif`, wasm `check_sarif` | `expressir check-sarif <input> [dialect]` | `expressir validate check --format sarif`, composite GitHub Action (a thin wrapper over the CLI) |
+| Receipt canonical JSON + digest | Core API | `receipt::{canonical_json, canonicalize, digest_for}` | `expr_receipt_canonical`, `expr_receipt_digest` | PyO3/wasm `receipt_canonical`, `receipt_digest` | — (used by `receipt`) | Ruby `Expressir::Receipt.generate` remains the reference implementation |
+| Receipt build + verify (clause-cited findings, file digests, summary, digest) | Core API | `receipt::{build_receipt, verify_receipt, clause_for, summarize}` | `expr_receipt_build`, `expr_receipt_verify` | PyO3/wasm `receipt_build`, `receipt_verify` | `expressir receipt <input>... [--dialect D]` | `expressir receipt`, `expressir verify-receipt` (disk path resolution, `--output`, text report) |
+| Ed25519 signing / verification | Host crypto boundary | `receipt::{signature_bytes, attach_signature_json}` give the exact canonical bytes and attach `{alg, value}` | `expr_receipt_signature_bytes`, `expr_receipt_attach_signature` | PyO3/wasm `receipt_signature_bytes`, `receipt_attach_signature`; `verify` takes `signature_valid` | docs only (no crypto dependency) | Ruby OpenSSL `--sign` / `--key`; `expressir verify-receipt --verify-signature` |
+| Workspace manifest receipt (schema + P21 datasets + mappings) | Orchestration | — (uses `receipt::digest_for` / checker primitives) | — | — | — | `expressir receipt MANIFEST` (`Expressir::Receipt`) |
+| LER packages, schema manifests, `doctor` | Orchestration | — | — | — | — | `expressir package`, `expressir manifest`, `expressir doctor` |
+| SMRL XML index, changes import/validate | Orchestration | — | — | — | — | `expressir xml-index`, `expressir changes import|validate` |
+| GitHub Action (`action.yml`) | Orchestration | — | — | — | wraps `validate check --format sarif` | `expressir/expressir@v<version>` composite action |
+
+### SARIF 2.1.0
+
+`src/sarif.rs` is a byte-for-byte port of
+`Expressir::Express::CheckSarif` (expressir#1040):
+
+- `check_sarif(repository_wire, findings, options)` renders the SARIF
+  2.1.0 document; `check_sarif_for_wire` runs the core checker over the
+  wire first. Findings are the `expr_check` array (`{id, severity,
+  schema, message}`); an optional `"node"` field — a JSON pointer into
+  the repository wire or an object `{source_offset, source_length, id}`
+  — reproduces the Ruby-walk node regions. `node_regions` on the
+  `expr_check_sarif` option object attaches the core checker's own node
+  pointers.
+- Options: `tool_version` (default the engine version), `cwd` (the
+  `Dir.pwd` artifact-URI base; default the process working directory),
+  `sources` (object mapping each schema `file` path to its source text
+  — supplies regions; unreadable paths yield region-less results like
+  Ruby), `pretty` (default true) and `node_regions` (default false).
+- The document is deterministic: results sort by uri, start line/column,
+  rule id and message; rules sort by id; rule metadata uses the same 42
+  `NoteCatalog` ids with descriptions and clauses; `columnKind` is
+  `unicodeCodePoints`.
+- Parity: `tests/check_sarif.rs` checks Ruby-generated goldens for both
+  lanes (core-note schema fallback, matching `validate check --format
+  sarif` on the native lane; Ruby-walk node regions), a clean document,
+  the 1994 dialect and a construct-rich schema, and replays the Ruby
+  lane live with `EXPRESSIR_DIR` set.
+
+### Validation receipts
+
+`src/receipt.rs` is a port of `Expressir::ValidationReceipt`
+(expressir#1041) over the core checker's node-bearing findings:
+
+- Canonical JSON (`canonical_json`, `canonicalize`) sorts object keys
+  recursively with compact separators; `receipt_digest` is SHA-256 over
+  the canonical receipt without `receipt_digest` and `signature`.
+- `build_receipt` takes `{files: [{path, source}] | {path: source},
+  dialect?, tool_version?, grammar_digest?, generated_at?}` and returns
+  the canonical receipt (findings sorted and clause-cited with 1-based
+  line and byte column, file digests, summary, `receipt_digest`).
+  Sources are supplied by the caller, so the same build runs natively,
+  in Python and in wasm; the CLI reads files and computes display paths.
+- `verify_receipt` performs every non-cryptographic Ruby verifier step:
+  `receipt_version`, `receipt_digest`, file digests (with basename/order
+  overrides), re-run findings and summary equality, and the signature
+  structure checks.
+- **Signing boundary.** The core adds no crypto dependency and never
+  loads keys. `signature_bytes(receipt)` returns the exact canonical
+  UTF-8 bytes an Ed25519 signature covers (the canonical receipt without
+  `signature`, including `receipt_digest`); the host signs or verifies
+  them with its own crypto library (Ruby OpenSSL in the CLI, Node
+  `crypto`/WebCrypto, Python `cryptography`, a Rust consumer's crate of
+  choice). `attach_signature` adds `{"alg": "ed25519", "value":
+  "<base64>"}` and re-canonicalizes. `verify` accepts `signature_valid`
+  (the host's verdict over `signature_bytes`): true → `verified`, false
+  → `invalid`; absent behaves like Ruby's no-key path (`missing_key`).
+  Unsupported algorithms and malformed/base64-invalid values are
+  rejected with the Ruby messages.
+- Parity: `tests/receipt_parity.rs` checks Ruby-generated receipt and
+  verification-report goldens byte-for-byte (single and multi-file,
+  clean, dialect 1994, construct-rich), and with `EXPRESSIR_DIR` set
+  replays the Ruby lane live, including Ruby signing the Rust
+  signature bytes and verifying the Rust-attached signed receipt.
+
+### Orchestration-only surfaces
+
+The following stay CLI/Ruby surfaces by design (orchestration over the
+core primitives above — filesystem discovery, YAML manifests, archives,
+network/process integration):
+
+- `expressir doctor` (workspace readiness report + starter manifest),
+  LER package read/write (`expressir package`), schema manifests
+  (`expressir manifest`), and the unified workspace receipt
+  (`expressir receipt MANIFEST`, which runs schema, Part 21 dataset and
+  mapping validators in Ruby).
+- `expressir xml-index` (SMRL XML corpus index) and `expressir changes
+  import|validate` (eengine changes import).
+- The composite GitHub Action (`action.yml`): installs the Ruby gem and
+  runs `validate check --format sarif`, then posts the summary and
+  annotations from the SARIF document — a CI wrapper, not an engine
+  surface.
+- `expressir verify-receipt` disk resolution/`--format text` output and
+  `expressir receipt --sign/--output` (Ed25519 via Ruby OpenSSL, file
+  writing).
 
 ## Docker
 

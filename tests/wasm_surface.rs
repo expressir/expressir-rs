@@ -686,3 +686,86 @@ fn expressg_surfaces() {
         expressg_fixture("set_theory.pages.json")
     );
 }
+
+#[test]
+fn sarif_and_receipt_surfaces() {
+    use serde_json::json;
+    let source = "SCHEMA demo;\n  USE FROM missing_schema;\n  ENTITY e;\n    x : STRING;\n  END_ENTITY;\nEND_SCHEMA;\n";
+    let wire = wasm::wire_schema_json(source.to_string()).expect("wire parse");
+    let options = json!({
+        "tool_version": "9.9.9",
+        "sources": { "source.exp": source },
+    });
+    let sarif =
+        wasm::check_sarif_json(wire.clone(), None, Some(options.to_string()), None).expect("sarif");
+    assert!(sarif.contains("\"version\": \"9.9.9\""), "{sarif}");
+    assert!(
+        sarif.contains("\"ruleId\": \"check_unresolved_ref\""),
+        "{sarif}"
+    );
+    assert!(sarif.contains("\"startLine\": 1"), "{sarif}");
+    let node_options = json!({
+        "tool_version": "9.9.9",
+        "sources": { "source.exp": source },
+        "node_regions": true,
+        "pretty": false,
+    });
+    let noded = wasm::check_sarif_json(wire.clone(), None, Some(node_options.to_string()), None)
+        .expect("sarif nodes");
+    assert!(!noded.contains('\n'), "{noded}");
+    assert!(noded.contains("\"startLine\":2"), "{noded}");
+    let findings = wasm::check_json(wire.clone(), None).expect("findings");
+    let via_findings = wasm::check_sarif_json(
+        wire.clone(),
+        Some(findings),
+        Some(options.to_string()),
+        None,
+    )
+    .expect("sarif via findings");
+    assert_eq!(sarif, via_findings);
+    assert!(wasm::check_sarif_json("{not json".to_string(), None, None, None).is_err());
+
+    // Canonical JSON / digest over the same surface.
+    let canonical =
+        wasm::receipt_canonical_json(r#"{"b":1,"a":2}"#.to_string()).expect("canonical");
+    assert_eq!(canonical, r#"{"a":2,"b":1}"#);
+    let digest = wasm::receipt_digest_json(canonical.clone()).expect("digest");
+    assert_eq!(
+        digest,
+        expressir::compiled_set::sha256_hex(canonical.as_bytes())
+    );
+    assert!(wasm::receipt_canonical_json("{bad".to_string()).is_err());
+
+    // Build, verify, sign and attach entirely through the wasm surface.
+    let input = json!({
+        "files": [{"path": "demo.exp", "source": source}],
+        "tool_version": "9.9.9",
+    });
+    let receipt = wasm::receipt_build_json(input.to_string()).expect("receipt build");
+    let receipt_value: serde_json::Value = serde_json::from_str(&receipt).unwrap();
+    assert_eq!(receipt_value["findings"][0]["line"], 2);
+    assert_eq!(receipt_value["findings"][0]["column"], 3);
+    let bytes = wasm::receipt_signature_bytes_json(receipt.clone()).expect("sign bytes");
+    assert_eq!(bytes, receipt);
+    let signature =
+        "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==";
+    let signed = wasm::receipt_attach_signature_json(
+        receipt.clone(),
+        "ed25519".to_string(),
+        signature.to_string(),
+    )
+    .expect("attach");
+    let verify_options = json!({
+        "files": [{"path": "demo.exp", "source": source}],
+        "signature_valid": true,
+    });
+    let report = wasm::receipt_verify_json(signed.clone(), Some(verify_options.to_string()))
+        .expect("verify");
+    let report_value: serde_json::Value = serde_json::from_str(&report).unwrap();
+    assert_eq!(report_value["verified"], true, "{report}");
+    assert_eq!(report_value["checks"]["signature"], "verified");
+    let report = wasm::receipt_verify_json(signed, None).expect("verify no files");
+    let report_value: serde_json::Value = serde_json::from_str(&report).unwrap();
+    assert_eq!(report_value["checks"]["files"][0]["status"], "missing");
+    assert!(wasm::receipt_verify_json("{bad".to_string(), None).is_err());
+}

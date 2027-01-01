@@ -77,6 +77,59 @@ char *expr_check(const char *wire_json, const char *dialect);
 // ResolveReferencesModelVisitor. Returns the resolved wire.
 char *expr_resolve(const char *wire_json);
 
+// Renders the checker findings over a wire as a SARIF 2.1.0 document
+// — the ruby `Express::CheckSarif` / `validate check --format sarif`
+// (expressir#1102). `findings_json` NULL runs the core checker over
+// `wire_json` (using `dialect`, nullable); otherwise it is the finding
+// array to render. `options_json` NULL, empty, or a JSON object:
+// `tool_version` (default the engine version), `cwd` (the artifact URI
+// base, default the process working directory), `sources` (object
+// mapping each schema `file` path to its source text — supplies the
+// regions), `pretty` (boolean, default true) and `node_regions`
+// (boolean, default false: attach the checker's offending nodes when
+// running the checker).
+char *expr_check_sarif(const char *wire_json,
+                       const char *findings_json,
+                       const char *options_json,
+                       const char *dialect);
+
+// Canonical JSON of any JSON value — the ruby `Receipt.generate` /
+// `ValidationReceipt.canonical_json` (expressir#1102): recursively
+// sorted object keys, UTF-8, compact separators.
+char *expr_receipt_canonical(const char *value_json);
+
+// SHA-256 hex of the canonical JSON — the ruby
+// `ValidationReceipt.digest_for` over a JSON value (object keys are
+// sorted before hashing).
+char *expr_receipt_digest(const char *value_json);
+
+// Builds a clause-cited validation receipt — the ruby
+// `ValidationReceipt.generate` (expressir#1102). `input_json` is
+// `{files: [{path, source}] | {path: source}, dialect?, tool_version?,
+// grammar_digest?, generated_at?}`; returns the canonical receipt JSON
+// with `receipt_digest`. Ed25519 signing is the host's step over
+// [`expr_receipt_signature_bytes`].
+char *expr_receipt_build(const char *input_json);
+
+// The exact canonical bytes an Ed25519 signature covers: the canonical
+// receipt without `signature` (including `receipt_digest`).
+char *expr_receipt_signature_bytes(const char *receipt_json);
+
+// Attaches a signature `{alg, value}` (base64) to a receipt and
+// returns the signed receipt as canonical JSON — the ruby
+// `ValidationReceipt::Builder#sign_payload` output.
+char *expr_receipt_attach_signature(const char *receipt_json, const char *alg, const char *value);
+
+// Verifies a receipt — the ruby `ValidationReceipt.verify_json` minus
+// the Ed25519 cryptography (expressir#1102). `options_json` NULL,
+// empty, or `{files?: [{path, source}] | {path: source},
+// verify_signature?: bool, signature_valid?: bool, cwd?: string}`;
+// `signature_valid` is the host's Ed25519 verdict over the canonical
+// receipt and absent leaves a signed receipt at `missing_key`, like
+// the ruby no-key path. Returns the verification report as canonical
+// JSON (`{verified, checks, errors}`).
+char *expr_receipt_verify(const char *receipt_json, const char *options_json);
+
 // Parses an ISO-10303-21 exchange structure and re-emits it (#642):
 // the parse → write round trip through the full value model. Returns
 // the canonical text, or NULL with the error slot set.

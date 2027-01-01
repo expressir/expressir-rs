@@ -258,6 +258,72 @@ pub fn resolve_json(wire_json: String) -> Result<String, String> {
     serde_json::to_string(&wire).map_err(|e| format!("serialize: {e}"))
 }
 
+/// Renders the checker findings as a SARIF 2.1.0 document (the ruby
+/// `Express::CheckSarif`, expressir#1102). `findings_json` None runs
+/// the core checker over the wire (`dialect` optional); `options_json`
+/// carries `tool_version`, `cwd`, `sources`, `pretty` and
+/// `node_regions`.
+pub fn check_sarif_json(
+    wire_json: String,
+    findings_json: Option<String>,
+    options_json: Option<String>,
+    dialect: Option<String>,
+) -> Result<String, String> {
+    let wire: serde_json::Value =
+        serde_json::from_str(&wire_json).map_err(|e| format!("wire json: {e}"))?;
+    crate::sarif::check_sarif_request(
+        wire,
+        findings_json.as_deref(),
+        options_json.as_deref(),
+        dialect.as_deref(),
+    )
+}
+
+/// Canonical JSON of any JSON value (the ruby `Receipt.generate`).
+pub fn receipt_canonical_json(value_json: String) -> Result<String, String> {
+    crate::receipt::canonical_json_text(&value_json)
+}
+
+/// SHA-256 hex of the canonical JSON (the ruby
+/// `ValidationReceipt.digest_for`).
+pub fn receipt_digest_json(value_json: String) -> Result<String, String> {
+    crate::receipt::digest_for_text(&value_json)
+}
+
+/// Builds a clause-cited validation receipt over `input_json`; returns
+/// the canonical receipt JSON with `receipt_digest`.
+pub fn receipt_build_json(input_json: String) -> Result<String, String> {
+    crate::receipt::build_receipt_json(&input_json)
+}
+
+/// The exact canonical bytes an Ed25519 signature covers: the canonical
+/// receipt without `signature` (including `receipt_digest`).
+pub fn receipt_signature_bytes_json(receipt_json: String) -> Result<String, String> {
+    let receipt: serde_json::Value =
+        serde_json::from_str(&receipt_json).map_err(|e| format!("receipt json: {e}"))?;
+    crate::receipt::signature_bytes(&receipt)
+}
+
+/// Attaches a signature `{alg, value}` to a receipt; returns the signed
+/// receipt as canonical JSON.
+pub fn receipt_attach_signature_json(
+    receipt_json: String,
+    alg: String,
+    value: String,
+) -> Result<String, String> {
+    crate::receipt::attach_signature_json(&receipt_json, &alg, &value)
+}
+
+/// Verifies a receipt (`{verified, checks, errors}` as canonical JSON);
+/// `options_json` carries `files`, `verify_signature`, `signature_valid`
+/// and `cwd`.
+pub fn receipt_verify_json(
+    receipt_json: String,
+    options_json: Option<String>,
+) -> Result<String, String> {
+    crate::receipt::verify_receipt_json(&receipt_json, options_json.as_deref())
+}
+
 /// Computes documentation coverage over an attached wire (#644);
 /// `skip_types_json` is a JSON array of skip expressions.
 pub fn coverage_json(wire_json: String, skip_types_json: String) -> Result<String, String> {
@@ -632,8 +698,55 @@ mod bindings {
     }
 
     #[wasm_bindgen]
+    pub fn check_sarif(
+        wire_json: String,
+        findings_json: Option<String>,
+        options_json: Option<String>,
+        dialect: Option<String>,
+    ) -> Result<String, String> {
+        super::check_sarif_json(wire_json, findings_json, options_json, dialect)
+    }
+
+    #[wasm_bindgen]
     pub fn resolve(wire_json: String) -> Result<String, String> {
         super::resolve_json(wire_json)
+    }
+
+    #[wasm_bindgen]
+    pub fn receipt_canonical(value_json: String) -> Result<String, String> {
+        super::receipt_canonical_json(value_json)
+    }
+
+    #[wasm_bindgen]
+    pub fn receipt_digest(value_json: String) -> Result<String, String> {
+        super::receipt_digest_json(value_json)
+    }
+
+    #[wasm_bindgen]
+    pub fn receipt_build(input_json: String) -> Result<String, String> {
+        super::receipt_build_json(input_json)
+    }
+
+    #[wasm_bindgen]
+    pub fn receipt_signature_bytes(receipt_json: String) -> Result<String, String> {
+        super::receipt_signature_bytes_json(receipt_json)
+    }
+
+    #[wasm_bindgen]
+    pub fn receipt_attach_signature(
+        receipt_json: String,
+        alg: String,
+        value: String,
+    ) -> Result<String, String> {
+        super::receipt_attach_signature_json(receipt_json, alg, value)
+    }
+
+    #[wasm_bindgen]
+    pub fn receipt_verify(
+        receipt_json: String,
+        options_json: Option<String>,
+    ) -> Result<String, String> {
+        super::receipt_verify_json(receipt_json, options_json)
     }
 
     #[wasm_bindgen]

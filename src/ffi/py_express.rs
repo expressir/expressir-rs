@@ -162,6 +162,111 @@ fn resolve(py: Python<'_>, wire_json: &str) -> PyResult<String> {
     py.detach(|| Out(abi::expr_resolve(wire_json.as_ptr())).take())
 }
 
+/// Renders the checker findings as a SARIF 2.1.0 document (the ruby
+/// `Express::CheckSarif`): `findings_json` None runs the core checker
+/// over `wire_json` (`dialect` optional); `options_json` carries
+/// `tool_version`, `cwd`, `sources`, `pretty` and `node_regions`.
+#[pyfunction(signature = (wire_json, findings_json = None, options_json = None, dialect = None))]
+fn check_sarif(
+    py: Python<'_>,
+    wire_json: &str,
+    findings_json: Option<&str>,
+    options_json: Option<&str>,
+    dialect: Option<&str>,
+) -> PyResult<String> {
+    let wire_json = cstr(wire_json)?;
+    let findings_json = findings_json.map(cstr).transpose()?;
+    let options_json = options_json.map(cstr).transpose()?;
+    let dialect = dialect.map(cstr).transpose()?;
+    py.detach(|| {
+        let findings = findings_json
+            .as_ref()
+            .map_or(std::ptr::null(), |s| s.as_ptr());
+        let options = options_json
+            .as_ref()
+            .map_or(std::ptr::null(), |s| s.as_ptr());
+        let dialect = dialect.as_ref().map_or(std::ptr::null(), |s| s.as_ptr());
+        Out(abi::expr_check_sarif(
+            wire_json.as_ptr(),
+            findings,
+            options,
+            dialect,
+        ))
+        .take()
+    })
+}
+
+/// Canonical JSON of any JSON value (the ruby `Receipt.generate`).
+#[pyfunction]
+fn receipt_canonical(py: Python<'_>, value_json: &str) -> PyResult<String> {
+    let value_json = cstr(value_json)?;
+    py.detach(|| Out(abi::expr_receipt_canonical(value_json.as_ptr())).take())
+}
+
+/// SHA-256 hex of the canonical JSON (the ruby `ValidationReceipt.digest_for`).
+#[pyfunction]
+fn receipt_digest(py: Python<'_>, value_json: &str) -> PyResult<String> {
+    let value_json = cstr(value_json)?;
+    py.detach(|| Out(abi::expr_receipt_digest(value_json.as_ptr())).take())
+}
+
+/// Builds a clause-cited validation receipt over `input_json`
+/// (`{files, dialect?, tool_version?, grammar_digest?, generated_at?}`);
+/// returns the canonical receipt JSON with `receipt_digest`.
+#[pyfunction]
+fn receipt_build(py: Python<'_>, input_json: &str) -> PyResult<String> {
+    let input_json = cstr(input_json)?;
+    py.detach(|| Out(abi::expr_receipt_build(input_json.as_ptr())).take())
+}
+
+/// The exact canonical bytes an Ed25519 signature covers (the
+/// canonical receipt without `signature`).
+#[pyfunction]
+fn receipt_signature_bytes(py: Python<'_>, receipt_json: &str) -> PyResult<String> {
+    let receipt_json = cstr(receipt_json)?;
+    py.detach(|| Out(abi::expr_receipt_signature_bytes(receipt_json.as_ptr())).take())
+}
+
+/// Attaches a signature `{alg, value}` to a receipt; returns the signed
+/// receipt as canonical JSON.
+#[pyfunction]
+fn receipt_attach_signature(
+    py: Python<'_>,
+    receipt_json: &str,
+    alg: &str,
+    value: &str,
+) -> PyResult<String> {
+    let (receipt_json, alg, value) = (cstr(receipt_json)?, cstr(alg)?, cstr(value)?);
+    py.detach(|| {
+        Out(abi::expr_receipt_attach_signature(
+            receipt_json.as_ptr(),
+            alg.as_ptr(),
+            value.as_ptr(),
+        ))
+        .take()
+    })
+}
+
+/// Verifies a receipt (`{verified, checks, errors}` as canonical JSON);
+/// `options_json` carries `files`, `verify_signature`, `signature_valid`
+/// and `cwd`. Ed25519 verification is the host's step over
+/// `receipt_signature_bytes`.
+#[pyfunction(signature = (receipt_json, options_json = None))]
+fn receipt_verify(
+    py: Python<'_>,
+    receipt_json: &str,
+    options_json: Option<&str>,
+) -> PyResult<String> {
+    let receipt_json = cstr(receipt_json)?;
+    let options_json = options_json.map(cstr).transpose()?;
+    py.detach(|| {
+        let options = options_json
+            .as_ref()
+            .map_or(std::ptr::null(), |s| s.as_ptr());
+        Out(abi::expr_receipt_verify(receipt_json.as_ptr(), options)).take()
+    })
+}
+
 /// Parses an ISO 10303-21 population into its structural inventory.
 #[pyfunction]
 fn parse_population(py: Python<'_>, source: &str) -> PyResult<String> {
@@ -1031,7 +1136,14 @@ fn expressir_native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(format, m)?)?;
     m.add_function(wrap_pyfunction!(format_options, m)?)?;
     m.add_function(wrap_pyfunction!(check, m)?)?;
+    m.add_function(wrap_pyfunction!(check_sarif, m)?)?;
     m.add_function(wrap_pyfunction!(resolve, m)?)?;
+    m.add_function(wrap_pyfunction!(receipt_canonical, m)?)?;
+    m.add_function(wrap_pyfunction!(receipt_digest, m)?)?;
+    m.add_function(wrap_pyfunction!(receipt_build, m)?)?;
+    m.add_function(wrap_pyfunction!(receipt_signature_bytes, m)?)?;
+    m.add_function(wrap_pyfunction!(receipt_attach_signature, m)?)?;
+    m.add_function(wrap_pyfunction!(receipt_verify, m)?)?;
     m.add_function(wrap_pyfunction!(parse_population, m)?)?;
     m.add_function(wrap_pyfunction!(validate_population, m)?)?;
     m.add_function(wrap_pyfunction!(concat_schema, m)?)?;

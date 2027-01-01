@@ -183,3 +183,55 @@ fn cli_expressg_exports() {
     );
     assert!(err.contains("renders DIM 0.2 documents only"), "{err}");
 }
+
+#[test]
+fn cli_check_sarif_and_receipt() {
+    let dir = format!("{}/tests/fixtures/receipt", env!("CARGO_MANIFEST_DIR"));
+    let path = format!("{dir}/rich_violations.exp");
+    let (out, err, ok) = run(&["check-sarif", &path]);
+    assert!(ok, "check-sarif failed: {err}");
+    let doc: serde_json::Value = serde_json::from_str(&out).expect("sarif json");
+    assert_eq!(doc["version"], "2.1.0");
+    let results = doc["runs"][0]["results"].as_array().expect("results");
+    assert!(!results.is_empty());
+    // The CLI writes the same SARIF as the Ruby native lane for the
+    // fixture when the tool version matches.
+    let (out, _, ok) = run(&["check-sarif", &path, "1994"]);
+    assert!(ok && out.contains("\"version\": \"2.1.0\""));
+
+    // A deterministic receipt over the same fixture (no timestamp).
+    let (out, err, ok) = run(&["receipt", &path]);
+    assert!(ok, "receipt failed: {err}");
+    let receipt: serde_json::Value = serde_json::from_str(&out).expect("receipt json");
+    assert_eq!(receipt["receipt_version"], 1);
+    assert!(receipt.get("generated_at").is_none());
+    assert!(
+        receipt["findings"][0]["path"]
+            .as_str()
+            .unwrap_or("")
+            .ends_with("rich_violations.exp"),
+        "{}",
+        receipt["findings"][0]["path"]
+    );
+    assert!(receipt["receipt_digest"].as_str().unwrap().len() == 64);
+
+    // Dialect selection and multiple inputs (sorted by display path).
+    let clean = format!("{dir}/clean_schema.exp");
+    let (out, _, ok) = run(&["receipt", "--dialect", "10303-11:1994", &path, &clean]);
+    assert!(ok);
+    let receipt: serde_json::Value = serde_json::from_str(&out).expect("receipt json");
+    assert_eq!(receipt["dialect"], "10303-11:1994");
+    assert!(receipt["files"][0]["path"]
+        .as_str()
+        .unwrap_or("")
+        .ends_with("clean_schema.exp"));
+    assert!(receipt["files"][1]["path"]
+        .as_str()
+        .unwrap_or("")
+        .ends_with("rich_violations.exp"));
+    // Invalid dialect is an explicit error.
+    let (_, err, ok) = run(&["receipt", "--dialect", "bogus", &path]);
+    assert!(!ok && err.contains("dialect"), "{err}");
+    let (_, err, ok) = run(&["receipt"]);
+    assert!(!ok && err.contains("at least one EXPRESS file"), "{err}");
+}

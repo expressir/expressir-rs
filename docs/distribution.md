@@ -402,7 +402,13 @@ Renderer bridge (`render_svg` / `expr_expressg_render` /
 Verification: `cargo test --test interop_expressg` checks the committed
 Ruby-generated goldens (Annex J `annex_j1`-`annex_j4`, `j_example1`
 entity/schema, `j_example2` schema, `set_theory_schema` entity and page
-plan, the construct-rich inline schemas, unloaded interface targets,
+plan, the construct-rich inline schemas — including the Annex D
+branch-group and constraint-mark audit fixtures (`annex_d_branches`,
+`annex_d_constraints`: one ONEOF/AND marker per branch group, AND
+chains flattened, nested ONEOF groups, ANDOR unmarked, and `*` on
+rule-parameter entities, qualified UNIQUE references, WHERE-referenced
+explicit/derived/inverse attributes, WHERE-constrained types and UNIQUE
+aggregates, synced with expressir#1113) — unloaded interface targets,
 lone-schema-node documents, title/description/graph_id options and the
 `Dim.errors` messages) without Ruby; `cargo test --test
 expressg_renderer` covers the renderer validation, discovery and typed

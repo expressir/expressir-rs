@@ -4,7 +4,7 @@
 //! the helpers also accept the split `derived_attributes` /
 //! `inverse_attributes` layout that hydrated models may carry.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 use serde_json::Value;
 
@@ -392,12 +392,24 @@ pub(crate) fn rule_constrained_entity_ids(schema: &Value) -> Vec<String> {
     ids
 }
 
+/// The attribute name a UNIQUE rule item names: a bare attribute
+/// reference or a qualified `SELF\entity.attribute` reference
+/// (Annex D scls-d53 marks the constrained attribute with `*`).
+fn attribute_reference_name(reference: &Value) -> Option<String> {
+    if class_of(reference) == CLASS_ATTRIBUTE_REFERENCE {
+        return present_field(reference, "attribute")
+            .and_then(reference_id)
+            .map(|id| id.to_lowercase());
+    }
+    reference_id(reference).map(|id| id.to_lowercase())
+}
+
 pub(crate) fn unique_constrained_attribute_ids(entity: &Value) -> Vec<String> {
     let mut ids: Vec<String> = Vec::new();
     for rule in array_field(entity, "unique_rules") {
         for reference in array_field(rule, "attributes") {
-            if let Some(id) = reference_id(reference) {
-                push_unique(&mut ids, id.to_lowercase());
+            if let Some(id) = attribute_reference_name(reference) {
+                push_unique(&mut ids, id);
             }
         }
     }
@@ -452,18 +464,27 @@ pub(crate) fn where_constrained_attribute_ids(
     unique
 }
 
-/// Branch markers (`1` for ONEOF, `&` for AND) keyed by the subtype
-/// entity id (downcased), derived from a supertype entity's own
-/// SUPERTYPE OF expression and from subtype constraints that apply to
-/// it.
-pub(crate) fn branch_markers(
-    schema: &Value,
-    supertype_entity: &Value,
-) -> HashMap<String, Vec<String>> {
-    let mut markers: HashMap<String, Vec<String>> = HashMap::new();
+/// One branch group of a supertype's logical structure: the ONEOF
+/// (`1`) or AND (`&`) marker and the subtype entity ids (downcased) it
+/// closes.
+#[derive(Clone, Debug)]
+pub(crate) struct BranchGroup {
+    pub marker: &'static str,
+    pub members: Vec<String>,
+}
+
+/// Branch groups (`1` for ONEOF, `&` for AND) for a supertype's logical
+/// structure, in expression order, derived from the supertype entity's
+/// own SUPERTYPE OF expression and from each subtype constraint that
+/// applies to it. ONEOF and AND are the only supertype expressions
+/// EXPRESS-G can draw (ISO 10303-11 Annex D, "Subtype/supertype");
+/// ANDOR and other boolean forms carry no marker, while any ONEOF/AND
+/// groups nested inside them are still collected.
+pub(crate) fn branch_groups(schema: &Value, supertype_entity: &Value) -> Vec<BranchGroup> {
+    let mut groups: Vec<BranchGroup> = Vec::new();
     let mut seen: HashSet<usize> = HashSet::new();
     if let Some(expression) = present_field(supertype_entity, "supertype_expression") {
-        walk_branch_expression(expression, &mut markers, &mut seen);
+        walk_branch_groups(expression, &mut groups, &mut seen);
     }
     let entity_id = id_text(supertype_entity).unwrap_or_default();
     for constraint in subtype_constraints(schema) {
@@ -473,23 +494,19 @@ pub(crate) fn branch_markers(
             .is_some_and(|name| case_eq(name, &entity_id))
         {
             if let Some(expression) = present_field(constraint, "supertype_expression") {
-                walk_branch_expression(expression, &mut markers, &mut seen);
+                walk_branch_groups(expression, &mut groups, &mut seen);
             }
         }
     }
-    for values in markers.values_mut() {
-        let mut unique: Vec<String> = Vec::new();
-        for value in values.iter() {
-            push_unique(&mut unique, value.clone());
-        }
-        *values = unique;
-    }
-    markers
+    groups
+        .into_iter()
+        .filter(|group| !group.members.is_empty())
+        .collect()
 }
 
-fn walk_branch_expression(
+fn walk_branch_groups(
     expression: &Value,
-    markers: &mut HashMap<String, Vec<String>>,
+    groups: &mut Vec<BranchGroup>,
     seen: &mut HashSet<usize>,
 ) {
     let address = expression as *const Value as usize;
@@ -498,19 +515,34 @@ fn walk_branch_expression(
     }
     match class_of(expression) {
         CLASS_ONEOF_SUPERTYPE => {
+            let mut members: Vec<String> = Vec::new();
             for operand in array_field(expression, "operands") {
-                register_branch_operand(operand, Some("1"), markers, seen);
+                register_branch_operand(operand, &mut members, groups, seen);
+            }
+            let members = unique_values(members);
+            if !members.is_empty() {
+                groups.push(BranchGroup {
+                    marker: "1",
+                    members,
+                });
             }
         }
         CLASS_BINARY_SUPERTYPE => {
-            let marker = if str_field(expression, "operator") == Some("AND") {
-                Some("&")
+            if str_field(expression, "operator") == Some("AND") {
+                let mut members: Vec<String> = Vec::new();
+                collect_and_members(expression, &mut members, groups, seen, true);
+                let members = unique_values(members);
+                if !members.is_empty() {
+                    groups.push(BranchGroup {
+                        marker: "&",
+                        members,
+                    });
+                }
             } else {
-                None
-            };
-            for key in ["operand1", "operand2"] {
-                if let Some(operand) = present_field(expression, key) {
-                    register_branch_operand(operand, marker, markers, seen);
+                for key in ["operand1", "operand2"] {
+                    if let Some(operand) = present_field(expression, key) {
+                        walk_nested_branch(operand, groups, seen);
+                    }
                 }
             }
         }
@@ -520,18 +552,68 @@ fn walk_branch_expression(
 
 fn register_branch_operand(
     operand: &Value,
-    marker: Option<&str>,
-    markers: &mut HashMap<String, Vec<String>>,
+    members: &mut Vec<String>,
+    groups: &mut Vec<BranchGroup>,
     seen: &mut HashSet<usize>,
 ) {
     if class_of(operand) == CLASS_SIMPLE_REFERENCE {
-        if let (Some(marker), Some(id)) = (marker, str_field(operand, "id")) {
-            markers
-                .entry(id.to_lowercase())
-                .or_default()
-                .push(marker.to_string());
+        if let Some(id) = str_field(operand, "id") {
+            members.push(id.to_lowercase());
         }
     } else if operand.is_object() {
-        walk_branch_expression(operand, markers, seen);
+        walk_branch_groups(operand, groups, seen);
     }
+}
+
+fn walk_nested_branch(operand: &Value, groups: &mut Vec<BranchGroup>, seen: &mut HashSet<usize>) {
+    if !operand.is_object() || class_of(operand) == CLASS_SIMPLE_REFERENCE {
+        return;
+    }
+    walk_branch_groups(operand, groups, seen);
+}
+
+/// Flattens a chain of AND operators into one branch group (`a AND b
+/// AND c` parses as `AND(AND(a, b), c)`); a nested ONEOF/ANDOR
+/// expression becomes its own group.
+fn collect_and_members(
+    expression: &Value,
+    members: &mut Vec<String>,
+    groups: &mut Vec<BranchGroup>,
+    seen: &mut HashSet<usize>,
+    root: bool,
+) {
+    if expression.is_null() {
+        return;
+    }
+    if class_of(expression) == CLASS_SIMPLE_REFERENCE {
+        if let Some(id) = str_field(expression, "id") {
+            members.push(id.to_lowercase());
+        }
+    } else if class_of(expression) == CLASS_BINARY_SUPERTYPE
+        && str_field(expression, "operator") == Some("AND")
+    {
+        let address = expression as *const Value as usize;
+        if !root && seen.contains(&address) {
+            return;
+        }
+        seen.insert(address);
+        if let Some(operand) = present_field(expression, "operand1") {
+            collect_and_members(operand, members, groups, seen, false);
+        }
+        if let Some(operand) = present_field(expression, "operand2") {
+            collect_and_members(operand, members, groups, seen, false);
+        }
+    } else if expression.is_object() {
+        walk_branch_groups(expression, groups, seen);
+    }
+}
+
+fn unique_values(values: Vec<String>) -> Vec<String> {
+    let mut unique = Vec::new();
+    for value in values {
+        if !unique.contains(&value) {
+            unique.push(value);
+        }
+    }
+    unique
 }

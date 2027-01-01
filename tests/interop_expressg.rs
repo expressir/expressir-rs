@@ -90,10 +90,95 @@ fn entity_documents_match_the_ruby_goldens() {
 
 #[test]
 fn inline_entity_schemas_match_the_ruby_goldens() {
-    for stem in ["features", "decl", "simples"] {
+    for stem in [
+        "features",
+        "decl",
+        "simples",
+        "annex_d_branches",
+        "annex_d_constraints",
+    ] {
         let wire = wire_of(stem);
         assert_golden(&entity(&wire, "", None), &format!("{stem}.entity.json"));
     }
+}
+
+#[test]
+fn annex_d_branch_groups_and_constraint_marks_match_the_ruby_audit() {
+    // The Annex D supertype-expression and constraint-mark audit
+    // (expressir#1113): one marker per ONEOF/AND branch group, ANDOR
+    // unmarked, AND chains flattened, nested ONEOF groups each marked,
+    // and `*` on every constrained formation (rule parameter entities,
+    // qualified UNIQUE references, WHERE-referenced explicit, derived
+    // and inverse attributes, WHERE-constrained types, UNIQUE
+    // aggregates).
+    fn edge_labels(document: &Value, id: &str) -> Vec<String> {
+        let edge = document["graph"]["edges"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|edge| edge["id"] == id)
+            .unwrap_or_else(|| panic!("missing edge {id}"));
+        edge["labels"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|label| label["text"].as_str().unwrap().to_string())
+            .collect()
+    }
+    fn node_text(document: &Value, id: &str) -> Vec<String> {
+        document["graph"]["children"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|node| node["id"] == id)
+            .unwrap_or_else(|| panic!("missing node {id}"))["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|block| block["text"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    let branches = wire_of("annex_d_branches");
+    let document: Value = serde_json::from_str(&entity(&branches, "", None)).unwrap();
+    for (id, expected) in [
+        ("subtype-a-0", vec!["1"]),
+        ("subtype-b-0", vec![]),
+        ("subtype-c-0", vec!["1"]),
+        ("subtype-d-0", vec![]),
+        ("subtype-e-0", vec![]),
+        ("subtype-p-0", vec!["&"]),
+        ("subtype-q-0", vec![]),
+        ("subtype-r-0", vec![]),
+        ("subtype-x-0", vec!["1"]),
+        ("subtype-y-0", vec!["1"]),
+        ("subtype-z-0", vec![]),
+    ] {
+        assert_eq!(edge_labels(&document, id), expected, "{id}");
+    }
+
+    let constraints = wire_of("annex_d_constraints");
+    let document: Value = serde_json::from_str(&entity(&constraints, "", None)).unwrap();
+    assert_eq!(node_text(&document, "entity-free"), vec!["*free"]);
+    assert_eq!(
+        node_text(&document, "type-constrained"),
+        vec!["*constrained"]
+    );
+    assert_eq!(edge_labels(&document, "attr-sub-a"), vec!["(RT) *a"]);
+    assert_eq!(edge_labels(&document, "attr-sub-b"), vec!["*b"]);
+    assert_eq!(edge_labels(&document, "attr-sub-c"), vec!["*c"]);
+    assert_eq!(
+        edge_labels(&document, "derived-sub-dval"),
+        vec!["(DER) *dval"]
+    );
+    assert_eq!(
+        edge_labels(&document, "attr-sub-children"),
+        vec!["children S[0:?]", "(INV) *parents S[0:2]"]
+    );
+    assert_eq!(
+        edge_labels(&document, "type-values_type-repr"),
+        vec!["*A[1:3]"]
+    );
 }
 
 #[test]

@@ -73,7 +73,7 @@ pub(crate) struct EntityGraph<'a> {
     pub(crate) definition_keys: Vec<String>,
     local_keys: HashMap<String, String>,
     direct_inverses: HashMap<(String, String), Vec<DirectInverse<'a>>>,
-    branch_markers: HashMap<String, HashMap<String, Vec<String>>>,
+    branch_groups: HashMap<String, Vec<model::BranchGroup>>,
     entity_rule_ids: Vec<String>,
     direct_inverse_ids: HashSet<usize>,
 }
@@ -90,7 +90,7 @@ impl<'a> EntityGraph<'a> {
             definition_keys: Vec::new(),
             local_keys: HashMap::new(),
             direct_inverses: HashMap::new(),
-            branch_markers: HashMap::new(),
+            branch_groups: HashMap::new(),
             entity_rule_ids: model::rule_constrained_entity_ids(schema),
             direct_inverse_ids: HashSet::new(),
         };
@@ -127,7 +127,7 @@ impl<'a> EntityGraph<'a> {
         self.build_local_keys();
         self.build_definition_nodes();
         self.map_direct_inverses();
-        self.compute_branch_markers();
+        self.compute_branch_groups();
         self.emit_subtype_edges();
         self.emit_attribute_edges();
         self.emit_type_edges();
@@ -304,22 +304,22 @@ impl<'a> EntityGraph<'a> {
         None
     }
 
-    fn compute_branch_markers(&mut self) {
+    fn compute_branch_groups(&mut self) {
         let schema = self.schema;
         let entities: Vec<&'a Value> = model::entities(schema).iter().collect();
         let mut all = HashMap::new();
         for entity in entities {
-            let markers = model::branch_markers(schema, entity);
+            let groups = model::branch_groups(schema, entity);
             let id = model::id_text(entity).unwrap_or_default().to_lowercase();
-            all.insert(id, markers);
+            all.insert(id, groups);
         }
-        self.branch_markers = all;
+        self.branch_groups = all;
     }
 
     fn emit_subtype_edges(&mut self) {
         let schema = self.schema;
         let entities: Vec<&'a Value> = model::entities(schema).iter().collect();
-        let mut emitted_markers: HashSet<(String, String)> = HashSet::new();
+        let mut emitted_groups: HashSet<String> = HashSet::new();
         for entity in entities {
             let entity_id = model::id_text(entity).unwrap_or_default();
             for (index, reference) in model::array_field(entity, "subtype_of").iter().enumerate() {
@@ -331,25 +331,12 @@ impl<'a> EntityGraph<'a> {
                     .get(&supertype_key)
                     .and_then(|&position| self.nodes[position].definition_id.clone())
                     .or_else(|| model::reference_id(reference));
-                let mut labels = Vec::new();
-                if let Some(supertype_id) = &supertype_id {
-                    let marker = self
-                        .branch_markers
-                        .get(&supertype_id.to_lowercase())
-                        .and_then(|markers| markers.get(&entity_id.to_lowercase()))
-                        .and_then(|markers| markers.first())
-                        .cloned();
-                    if let Some(marker) = marker {
-                        let key = (supertype_id.to_lowercase(), marker.clone());
-                        if emitted_markers.insert(key) {
-                            labels.push(Label::at(
-                                marker,
-                                Placement::Text("source".to_string()),
-                                "above",
-                            ));
-                        }
+                let labels = match &supertype_id {
+                    Some(supertype_id) => {
+                        self.branch_marker_labels(supertype_id, entity, &mut emitted_groups)
                     }
-                }
+                    None => Vec::new(),
+                };
                 self.add_edge(
                     format!("subtype-{entity_id}-{index}"),
                     supertype_key,
@@ -361,6 +348,40 @@ impl<'a> EntityGraph<'a> {
                 );
             }
         }
+    }
+
+    /// Labels the subtype edge with the marker (`1`/`&`) of every
+    /// branch group it closes, once per group (on the group's first
+    /// emitted subtype edge).
+    fn branch_marker_labels(
+        &self,
+        supertype_id: &str,
+        subtype_entity: &Value,
+        emitted: &mut HashSet<String>,
+    ) -> Vec<Label> {
+        let supertype_key = supertype_id.to_lowercase();
+        let subtype_id = model::id_text(subtype_entity)
+            .unwrap_or_default()
+            .to_lowercase();
+        let mut labels = Vec::new();
+        let Some(groups) = self.branch_groups.get(&supertype_key) else {
+            return labels;
+        };
+        for (index, group) in groups.iter().enumerate() {
+            if !group.members.contains(&subtype_id) {
+                continue;
+            }
+            let key = format!("{supertype_key}:{index}");
+            if !emitted.insert(key) {
+                continue;
+            }
+            labels.push(Label::at(
+                group.marker,
+                Placement::Text("source".to_string()),
+                "above",
+            ));
+        }
+        labels
     }
 
     fn emit_attribute_edges(&mut self) {
@@ -458,7 +479,7 @@ impl<'a> EntityGraph<'a> {
     }
 
     fn constrained_attribute_names(&self, entity: &Value) -> Vec<String> {
-        let attributes = model::explicit_attributes(entity);
+        let attributes = model::entity_attributes(entity);
         let unique_ids = model::unique_constrained_attribute_ids(entity);
         let where_ids = model::where_constrained_attribute_ids(entity, &attributes);
         let mut combined = unique_ids;

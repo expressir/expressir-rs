@@ -12,6 +12,11 @@
 # no token secret exists at all; until that one-time registration the
 # publish step fails harmlessly — see expressir#619).
 #
+# The release tag this job pushes also triggers the Distribution workflow
+# (distribution.yml), which publishes the container image to
+# ghcr.io/expressir/expressir-rs and the Homebrew formula (tap + release
+# asset) and smoke tests both — see docs/distribution.md.
+#
 # See: https://release-plz.dev/docs/config
 
 name: Release

@@ -1,0 +1,625 @@
+# Distribution pipeline for expressir-rs (expressir#1097).
+#
+# Release-plz tags every release `v<version>` once the crate is on
+# crates.io. A tag push — and the manual workflow_dispatch, which replays an
+# existing release tag — fans the two public distribution surfaces out:
+#
+#   1. Container image: built from the repository Dockerfile for
+#      linux/amd64 and linux/arm64 on native runners, pushed by digest to
+#      ghcr.io/expressir/expressir-rs, then assembled into one multi-arch
+#      manifest tagged `<version>`, `<major>.<minor>`, and `latest`.
+#      scripts/container_smoke_test.sh (expressir version/help/format/parse,
+#      the non-root uid 10001 identity, the header + cdylib layout, and the
+#      OCI source label) runs on the pushed digest per platform and again
+#      on the pulled `<version>` tag from both architectures.
+#
+#   2. Homebrew formula: regenerated from the template for the release
+#      version with scripts/update_homebrew_formula.sh (crates.io tarball
+#      checksum), install-tested through a local tap with
+#      `brew install` + `brew test` on macOS and Linux, then attached to the
+#      GitHub release as `expressir.rb` and pushed to
+#      Formula/expressir.rb of the expressir/homebrew-tap tap when that
+#      repository exists. When the tap was updated, the published tap path
+#      (`expressir/tap/expressir`) is installed and smoke tested on macOS
+#      and Linux as well.
+#
+# Pull requests that touch the distribution inputs run the same builds,
+# formula check, and install smoke tests without logging in or publishing.
+#
+# Owner one-time steps (see docs/distribution.md):
+#   - create the public expressir/homebrew-tap repository; the workflow
+#     emits a notice and skips the tap publish while the repository does
+#     not exist, and EXPRESSIR_CI_PAT_TOKEN must be able to push to it;
+#   - after the first image publish, set the ghcr.io/expressir/expressir-rs
+#     package visibility to public (GHCR packages start private).
+
+name: Distribution
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to distribute, e.g. v2.5.37"
+        required: true
+        type: string
+      skip_publish:
+        description: "Build and smoke test only; do not push the image or formula"
+        required: false
+        default: false
+        type: boolean
+  pull_request:
+    paths:
+      - ".github/workflows/distribution.yml"
+      - "Dockerfile"
+      - ".dockerignore"
+      - "packaging/homebrew/expressir.rb"
+      - "scripts/container_smoke_test.sh"
+      - "scripts/update_homebrew_formula.sh"
+      - "docs/distribution.md"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: distribution-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  resolve:
+    name: Resolve the release
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.resolve.outputs.tag }}
+      version: ${{ steps.resolve.outputs.version }}
+      ref: ${{ steps.resolve.outputs.ref }}
+      sha: ${{ steps.resolve.outputs.sha }}
+      is_release: ${{ steps.resolve.outputs.is_release }}
+      publish: ${{ steps.resolve.outputs.publish }}
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Resolve the tag, version, and publish mode
+        id: resolve
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_SKIP_PUBLISH: ${{ inputs.skip_publish }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            version="$(awk -F'"' '/^version = "/ { print $2; exit }' Cargo.toml)"
+            sha="${PR_HEAD_SHA:-$GITHUB_SHA}"
+            echo "Pull request: crate version ${version} at ${sha}; build and smoke only."
+            {
+              echo "tag="
+              echo "version=${version}"
+              echo "ref=refs/pull/${PR_NUMBER}/merge"
+              echo "sha=${sha}"
+              echo "is_release=false"
+              echo "publish=false"
+            } >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            tag="$INPUT_TAG"
+          else
+            tag="$EVENT_REF_NAME"
+          fi
+          if [ -z "$tag" ]; then
+            echo "::error::workflow_dispatch requires the tag input (e.g. v2.5.37)"
+            exit 1
+          fi
+          case "$tag" in
+            v*) ;;
+            *)
+              echo "::error::${tag} is not a v* tag"
+              exit 1
+              ;;
+          esac
+          if ! git rev-parse --verify --quiet "refs/tags/${tag}^{commit}" > /dev/null; then
+            git fetch --quiet --tags --force origin
+          fi
+          if ! git rev-parse --verify --quiet "refs/tags/${tag}^{commit}" > /dev/null; then
+            echo "::error::tag ${tag} does not exist in ${GITHUB_REPOSITORY}"
+            exit 1
+          fi
+          sha="$(git rev-parse "refs/tags/${tag}^{commit}")"
+          version="$(git show "${sha}:Cargo.toml" | awk -F'"' '/^version = "/ { print $2; exit }')"
+          if [ "v${version}" != "$tag" ]; then
+            echo "::notice::${tag} points at ${sha}, whose Cargo.toml is version ${version}; not a release tag (legacy v0.1.x ext-pin tags land here), skipping distribution."
+            is_release=false
+            publish=false
+          else
+            echo "Release tag ${tag} -> ${sha} (crate version ${version})"
+            is_release=true
+            if [ "${INPUT_SKIP_PUBLISH:-false}" = "true" ]; then
+              publish=false
+            else
+              publish=true
+            fi
+          fi
+          {
+            echo "tag=${tag}"
+            echo "version=${version}"
+            echo "ref=refs/tags/${tag}"
+            echo "sha=${sha}"
+            echo "is_release=${is_release}"
+            echo "publish=${publish}"
+          } >> "$GITHUB_OUTPUT"
+
+  container-build:
+    name: Container image ${{ matrix.platform }}
+    needs: resolve
+    if: github.event_name == 'pull_request' || needs.resolve.outputs.is_release == 'true'
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux/amd64
+            runner: ubuntu-latest
+            arch: amd64
+            container_uname: x86_64
+          - platform: linux/arm64
+            runner: ubuntu-22.04-arm
+            arch: arm64
+            container_uname: aarch64
+    env:
+      IMAGE: ghcr.io/${{ github.repository }}
+      ARCH: ${{ matrix.arch }}
+      CONTAINER_UNAME: ${{ matrix.container_uname }}
+    steps:
+      - name: Check out the distribution workflow ref (scripts)
+        uses: actions/checkout@v4
+
+      # The source being built is the release tag commit; on a manual
+      # dispatch to an older tag that differs from the ref this workflow
+      # file runs from (main), the tag tree is checked out separately so
+      # the image stays faithful to the released source.
+      - name: Check out the release source
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve.outputs.ref }}
+          path: source
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        if: needs.resolve.outputs.publish == 'true'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push the platform image by digest
+        id: build-push
+        if: needs.resolve.outputs.publish == 'true'
+        uses: docker/build-push-action@v6
+        with:
+          context: source
+          platforms: ${{ matrix.platform }}
+          push: true
+          outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
+          build-args: EXPRESSIR_VERSION=${{ needs.resolve.outputs.version }}
+          labels: |
+            org.opencontainers.image.title=expressir
+            org.opencontainers.image.description=Rust engine for EXPRESS (ISO 10303-11) schemas and Part 21 populations
+            org.opencontainers.image.source=https://github.com/expressir/expressir-rs
+            org.opencontainers.image.url=https://github.com/expressir/expressir-rs
+            org.opencontainers.image.licenses=MIT
+            org.opencontainers.image.version=${{ needs.resolve.outputs.version }}
+            org.opencontainers.image.revision=${{ needs.resolve.outputs.sha }}
+          cache-from: type=gha,scope=container-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=container-${{ matrix.arch }}
+
+      - name: Record the pushed digest
+        if: needs.resolve.outputs.publish == 'true'
+        env:
+          DIGEST: ${{ steps.build-push.outputs.digest }}
+        run: |
+          set -euo pipefail
+          [ -n "$DIGEST" ] || { echo "::error::build-push produced no digest"; exit 1; }
+          mkdir -p digests
+          printf '%s\n' "$DIGEST" > "digests/digest-${ARCH}.txt"
+
+      - name: Upload the digest
+        if: needs.resolve.outputs.publish == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: container-digest-${{ matrix.arch }}
+          path: digests/digest-${{ matrix.arch }}.txt
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Smoke test the pushed digest
+        if: needs.resolve.outputs.publish == 'true'
+        env:
+          DIGEST: ${{ steps.build-push.outputs.digest }}
+        run: |
+          set -euo pipefail
+          docker pull "${IMAGE}@${DIGEST}"
+          bash scripts/container_smoke_test.sh "${IMAGE}@${DIGEST}" "${{ needs.resolve.outputs.version }}" "${CONTAINER_UNAME}"
+
+      - name: Build the platform image locally (no publish)
+        id: build-load
+        if: needs.resolve.outputs.publish != 'true'
+        uses: docker/build-push-action@v6
+        with:
+          context: source
+          platforms: ${{ matrix.platform }}
+          load: true
+          tags: expressir:ci-${{ matrix.arch }}
+          build-args: EXPRESSIR_VERSION=${{ needs.resolve.outputs.version }}
+          labels: |
+            org.opencontainers.image.title=expressir
+            org.opencontainers.image.description=Rust engine for EXPRESS (ISO 10303-11) schemas and Part 21 populations
+            org.opencontainers.image.source=https://github.com/expressir/expressir-rs
+            org.opencontainers.image.url=https://github.com/expressir/expressir-rs
+            org.opencontainers.image.licenses=MIT
+            org.opencontainers.image.version=${{ needs.resolve.outputs.version }}
+            org.opencontainers.image.revision=${{ needs.resolve.outputs.sha }}
+          cache-from: type=gha,scope=container-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=container-${{ matrix.arch }}
+
+      - name: Smoke test the local image (no publish)
+        if: needs.resolve.outputs.publish != 'true'
+        run: |
+          set -euo pipefail
+          bash scripts/container_smoke_test.sh "expressir:ci-${ARCH}" "${{ needs.resolve.outputs.version }}" "${CONTAINER_UNAME}"
+
+  container-manifest:
+    name: Assemble the multi-arch manifest
+    needs: [resolve, container-build]
+    if: needs.resolve.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    env:
+      IMAGE: ghcr.io/${{ github.repository }}
+    steps:
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Download the per-platform digests
+        uses: actions/download-artifact@v4
+        with:
+          pattern: container-digest-*
+          path: digests
+          merge-multiple: true
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Create the tagged manifest list
+        env:
+          VERSION: ${{ needs.resolve.outputs.version }}
+        run: |
+          set -euo pipefail
+          digests=()
+          for f in digests/digest-*.txt; do
+            [ -f "$f" ] || continue
+            digest="$(tr -d '\r\n' < "$f")"
+            [ -n "$digest" ] && digests+=("${IMAGE}@${digest}")
+          done
+          if [ "${#digests[@]}" -ne 2 ]; then
+            echo "::error::expected two platform digests, found ${#digests[@]}"
+            ls -la digests || true
+            exit 1
+          fi
+          tags=("${IMAGE}:${VERSION}" "${IMAGE}:${VERSION%.*}")
+          case "$VERSION" in
+            *-*) ;; # prerelease: no `latest`
+            *) tags+=("${IMAGE}:latest") ;;
+          esac
+          tag_args=()
+          for t in "${tags[@]}"; do
+            tag_args+=(-t "$t")
+          done
+          docker buildx imagetools create "${tag_args[@]}" "${digests[@]}"
+          echo "Published tags: ${tags[*]}"
+
+      - name: Verify both platforms are in the manifest
+        env:
+          VERSION: ${{ needs.resolve.outputs.version }}
+        run: |
+          set -euo pipefail
+          out="$(docker buildx imagetools inspect "${IMAGE}:${VERSION}")"
+          printf '%s\n' "$out"
+          for platform in linux/amd64 linux/arm64; do
+            grep -q "$platform" <<<"$out" || {
+              echo "::error::${platform} missing from ${IMAGE}:${VERSION}"
+              exit 1
+            }
+          done
+
+  container-published-smoke:
+    name: Pull smoke test (${{ matrix.platform }})
+    needs: [resolve, container-manifest]
+    if: needs.resolve.outputs.publish == 'true'
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+      packages: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux/amd64
+            runner: ubuntu-latest
+            container_uname: x86_64
+          - platform: linux/arm64
+            runner: ubuntu-22.04-arm
+            container_uname: aarch64
+    env:
+      IMAGE: ghcr.io/${{ github.repository }}
+    steps:
+      - name: Check out the smoke test
+        uses: actions/checkout@v4
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Pull the published image and smoke test it
+        env:
+          VERSION: ${{ needs.resolve.outputs.version }}
+        run: |
+          set -euo pipefail
+          docker pull "${IMAGE}:${VERSION}"
+          bash scripts/container_smoke_test.sh "${IMAGE}:${VERSION}" "${VERSION}" "${{ matrix.container_uname }}"
+
+  formula-generate:
+    name: Generate the Homebrew formula artifact
+    needs: resolve
+    if: github.event_name == 'pull_request' || needs.resolve.outputs.is_release == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out the distribution scripts and template
+        uses: actions/checkout@v4
+
+      - name: Check the scripts and the in-tree formula
+        run: |
+          set -euo pipefail
+          bash -n scripts/update_homebrew_formula.sh
+          bash -n scripts/container_smoke_test.sh
+          ruby -c packaging/homebrew/expressir.rb
+
+      - name: Generate the formula for the release version
+        if: needs.resolve.outputs.is_release == 'true'
+        env:
+          VERSION: ${{ needs.resolve.outputs.version }}
+          FORMULA_OUT: ${{ runner.temp }}/expressir.rb
+          # A release tag can land seconds before the crates.io tarball is
+          # visible; wait for it instead of failing the publish.
+          EXPRESSIR_CRATE_WAIT_ATTEMPTS: "40"
+          EXPRESSIR_CRATE_WAIT_SECONDS: "15"
+        run: |
+          set -euo pipefail
+          bash scripts/update_homebrew_formula.sh "$VERSION" --output "$FORMULA_OUT"
+          ruby -c "$FORMULA_OUT"
+
+      - name: Check the in-tree formula against crates.io (pull requests)
+        if: needs.resolve.outputs.is_release != 'true'
+        run: |
+          set -euo pipefail
+          bash scripts/update_homebrew_formula.sh --check packaging/homebrew/expressir.rb
+          cp packaging/homebrew/expressir.rb "${RUNNER_TEMP}/expressir.rb"
+          ruby -c "${RUNNER_TEMP}/expressir.rb"
+
+      - name: Upload the formula
+        uses: actions/upload-artifact@v4
+        with:
+          name: expressir-formula
+          path: ${{ runner.temp }}/expressir.rb
+          if-no-files-found: error
+          retention-days: 7
+
+  formula-smoke:
+    name: Homebrew install smoke (${{ matrix.os }})
+    needs: [resolve, formula-generate]
+    if: github.event_name == 'pull_request' || needs.resolve.outputs.is_release == 'true'
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-latest]
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      HOMEBREW_NO_INSTALL_CLEANUP: "1"
+      HOMEBREW_NO_ENV_HINTS: "1"
+    steps:
+      - name: Download the formula artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: expressir-formula
+          path: formula
+
+      - name: Install the formula through a local tap and run its test
+        run: |
+          set -euo pipefail
+          if ! command -v brew >/dev/null 2>&1; then
+            eval "$(/home/linuxbrew/.linuxbrew/bin/brew shellenv)"
+          fi
+          brew --version
+          formula="${GITHUB_WORKSPACE}/formula/expressir.rb"
+          version="$(sed -n 's|.*/expressir-\([0-9][0-9A-Za-z.-]*\)\.crate"$|\1|p' "$formula")"
+          [ -n "$version" ] || { echo "::error::no expressir version in the formula url"; exit 1; }
+          echo "Installing expressir ${version} from ${formula}"
+          # Homebrew 7 refuses path formulae: install from a throwaway
+          # local tap (and trust it on the Homebrew versions that ask).
+          tap="local/expressir-smoke"
+          brew tap-new "$tap" --no-git
+          tap_repo="$(brew --repo "$tap")"
+          mkdir -p "$tap_repo/Formula"
+          cp "$formula" "$tap_repo/Formula/expressir.rb"
+          brew style "$tap_repo/Formula/expressir.rb"
+          if brew trust --help >/dev/null 2>&1; then
+            brew trust "$tap"
+          fi
+          brew install "$tap/expressir"
+          brew test "$tap/expressir"
+          brew_bin_dir="$(brew --prefix)/bin"
+          export PATH="${brew_bin_dir}:${PATH}"
+          installed="$(expressir version | tr -d '\r')"
+          [ "$installed" = "expressir ${version}" ] || {
+            echo "::error::expressir version printed '${installed}', expected 'expressir ${version}'"
+            exit 1
+          }
+          formatted="$(printf 'SCHEMA demo;\n\n  ENTITY e;\n    a : STRING;\n  END_ENTITY;\n\nEND_SCHEMA;\n' | expressir format -)"
+          grep -q 'SCHEMA demo;' <<<"$formatted"
+          echo "Homebrew smoke passed: expressir ${version} on $(uname -s) $(uname -m)"
+
+  formula-publish:
+    name: Publish the Homebrew formula
+    needs: [resolve, formula-generate, formula-smoke]
+    if: needs.resolve.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      tap_published: ${{ steps.tap.outputs.tap_published }}
+    env:
+      TAG: ${{ needs.resolve.outputs.tag }}
+      VERSION: ${{ needs.resolve.outputs.version }}
+    steps:
+      - name: Download the formula artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: expressir-formula
+          path: formula
+
+      - name: Attach expressir.rb to the GitHub release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          formula="${GITHUB_WORKSPACE}/formula/expressir.rb"
+          attached=false
+          for _attempt in 1 2 3 4 5 6; do
+            if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+              gh release upload "$TAG" "$formula" --repo "$GITHUB_REPOSITORY" --clobber
+              echo "Attached expressir.rb to the ${TAG} release."
+              attached=true
+              break
+            fi
+            sleep 10
+          done
+          if [ "$attached" != "true" ]; then
+            echo "::notice::No GitHub release exists for ${TAG}; skipping the formula attachment."
+          fi
+
+      - name: Publish Formula/expressir.rb to expressir/homebrew-tap when the tap exists
+        id: tap
+        env:
+          GH_TOKEN: ${{ secrets.EXPRESSIR_CI_PAT_TOKEN }}
+          TAP_REPO: expressir/homebrew-tap
+        run: |
+          set -euo pipefail
+          formula="${GITHUB_WORKSPACE}/formula/expressir.rb"
+          if [ -z "${GH_TOKEN:-}" ]; then
+            echo "::notice::EXPRESSIR_CI_PAT_TOKEN is not set; skipping the Homebrew tap publish."
+            echo "tap_published=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if ! gh api "repos/${TAP_REPO}" --jq .default_branch > /dev/null 2>&1; then
+            echo "::notice::${TAP_REPO} does not exist yet or is not visible to EXPRESSIR_CI_PAT_TOKEN (owner one-time step); the formula is attached to the ${TAG} release and the tap publish is skipped."
+            echo "tap_published=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          branch="$(gh api "repos/${TAP_REPO}" --jq .default_branch)"
+          [ -n "$branch" ] || branch="main"
+          work="${RUNNER_TEMP}/homebrew-tap"
+          rm -rf "$work"
+          # shellcheck disable=SC2016 # ${GH_TOKEN} expands inside the credential helper at run time
+          git -c credential.helper='!f() { echo username=x-access-token; echo "password=${GH_TOKEN}"; }; f' \
+            clone --quiet "https://github.com/${TAP_REPO}.git" "$work"
+          cd "$work"
+          if git rev-parse --verify --quiet "refs/remotes/origin/${branch}" > /dev/null; then
+            git checkout --quiet -B "$branch" "origin/${branch}"
+          else
+            git checkout --quiet -B "$branch"
+          fi
+          mkdir -p Formula
+          cp "$formula" Formula/expressir.rb
+          status="$(git status --porcelain -- Formula/expressir.rb)"
+          if [ -n "$status" ]; then
+            login="$(gh api user --jq .login)"
+            uid="$(gh api user --jq .id)"
+            name="$(gh api user --jq 'if (.name // "") == "" then .login else .name end')"
+            git config user.name "$name"
+            git config user.email "${uid}+${login}@users.noreply.github.com"
+            git add Formula/expressir.rb
+            git commit --quiet \
+              -m "expressir: update formula to ${VERSION}" \
+              -m "Regenerate Formula/expressir.rb for expressir ${VERSION} from the expressir-rs release ${TAG} (url and sha256 pinned to the immutable crates.io tarball). Published by the expressir-rs distribution workflow (expressir/expressir-rs#1097)."
+            # shellcheck disable=SC2016 # ${GH_TOKEN} expands inside the credential helper at run time
+            git -c credential.helper='!f() { echo username=x-access-token; echo "password=${GH_TOKEN}"; }; f' \
+              push --quiet origin "HEAD:refs/heads/${branch}"
+            echo "Pushed Formula/expressir.rb (expressir ${VERSION}) to ${TAP_REPO}@${branch}."
+          else
+            echo "::notice::${TAP_REPO} already carries Formula/expressir.rb for expressir ${VERSION}."
+          fi
+          echo "tap_published=true" >> "$GITHUB_OUTPUT"
+
+  tap-smoke:
+    name: Published tap install smoke (${{ matrix.os }})
+    needs: [resolve, formula-publish]
+    if: needs.resolve.outputs.publish == 'true' && needs.formula-publish.outputs.tap_published == 'true'
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-latest]
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      HOMEBREW_NO_INSTALL_CLEANUP: "1"
+      HOMEBREW_NO_ENV_HINTS: "1"
+    steps:
+      - name: Install expressir from the published tap and smoke test it
+        env:
+          VERSION: ${{ needs.resolve.outputs.version }}
+        run: |
+          set -euo pipefail
+          if ! command -v brew >/dev/null 2>&1; then
+            eval "$(/home/linuxbrew/.linuxbrew/bin/brew shellenv)"
+          fi
+          brew --version
+          brew tap expressir/tap
+          if brew trust --help >/dev/null 2>&1; then
+            brew trust expressir/tap
+          fi
+          brew install expressir/tap/expressir
+          brew test expressir/tap/expressir
+          brew_bin_dir="$(brew --prefix)/bin"
+          export PATH="${brew_bin_dir}:${PATH}"
+          installed="$(expressir version | tr -d '\r')"
+          [ "$installed" = "expressir ${VERSION}" ] || {
+            echo "::error::expressir version printed '${installed}', expected 'expressir ${VERSION}'"
+            exit 1
+          }
+          formatted="$(printf 'SCHEMA demo;\n\n  ENTITY e;\n    a : STRING;\n  END_ENTITY;\n\nEND_SCHEMA;\n' | expressir format -)"
+          grep -q 'SCHEMA demo;' <<<"$formatted"
+          echo "Published tap smoke passed: expressir ${VERSION} on $(uname -s) $(uname -m)"

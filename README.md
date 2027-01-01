@@ -48,12 +48,18 @@ See [docs/distribution.md](docs/distribution.md) for the distribution
 artifacts:
 
 - `expressir` CLI binary (`cargo build --release --bin expressir` /
-  `cargo install expressir --locked`)
+  `cargo install expressir --locked` from crates.io)
 - C ABI header `include/expressir.h` (59 `expr_*` functions, opaque
   `ExprSession`/`ExprSet`/`ExprBatch` handles), generated with cbindgen
   via `scripts/gen_c_header.sh` and gated by `cargo test --test c_abi_header`
-- container image (`Dockerfile` + `.dockerignore`)
-- Homebrew formula template (`packaging/homebrew/expressir.rb`)
+- container image `ghcr.io/expressir/expressir-rs` (linux/amd64 +
+  linux/arm64, tags `<version>`, `<major>.<minor>`, `latest`; built from
+  `Dockerfile` + `.dockerignore` by `.github/workflows/distribution.yml`)
+- Homebrew formula `packaging/homebrew/expressir.rb`, published as
+  `Formula/expressir.rb` in the `expressir/tap` tap
+  (`expressir/homebrew-tap`) and as the `expressir.rb` asset of every
+  GitHub release; `scripts/update_homebrew_formula.sh` pins it to the
+  crates.io tarball
 
 ## Development
 
@@ -67,9 +73,12 @@ bundle install && bundle exec rake expressir:grammar:dump  # regenerate the gram
 
 Releases are automated with [release-plz](https://release-plz.dev): every
 push to `main` opens a release PR with the next version and changelog;
-merging it tags the release. The crate is consumed through a git
-dependency by expressir's native extension, so crates.io publishing
-stays disabled.
+merging it publishes the crate to crates.io (trusted publishing) and tags
+the release `v<version>`. The release tag fans out to the bindings (see
+below) and to the [Distribution workflow](.github/workflows/distribution.yml),
+which publishes the container image to `ghcr.io/expressir/expressir-rs`
+and the Homebrew formula (tap + release asset) and smoke tests both; see
+[docs/distribution.md](docs/distribution.md#versioning-and-release-automation).
 
 ### Binding fan-out
 

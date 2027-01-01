@@ -1,20 +1,105 @@
 # Distribution
 
-Distribution artifacts for expressir-rs (expressir-rs#314): the
-`expressir` CLI binary, the stable C ABI header, the container image,
-and the Homebrew formula template.
+Distribution surfaces for expressir-rs (expressir-rs#314, expressir#1097):
+the `expressir` CLI binary, the stable C ABI header and cdylib, the
+published container image, and the Homebrew formula.
 
-| Artifact | Location | Verification |
+| Artifact | Published at / source | Verified by |
 | --- | --- | --- |
-| CLI binary | `src/bin/expressir.rs`, built with `cargo build --release --bin expressir` | `cargo test --test cli_binary` |
-| C ABI header | `include/expressir.h` (59 `expr_*` functions) | `cargo test --test c_abi_header` |
-| C ABI cdylib | `cargo build --release --lib` | `cargo test --test c_express_abi` |
-| Container image | `Dockerfile`, `.dockerignore` | `docker build -t expressir .` |
-| Homebrew formula | `packaging/homebrew/expressir.rb` | `ruby -c packaging/homebrew/expressir.rb`, `brew style` |
+| CLI binary | crates.io (`cargo install expressir --locked`), `src/bin/expressir.rs` | `cargo test --test cli_binary` |
+| Container image | `ghcr.io/expressir/expressir-rs` (tags `<version>`, `<major>.<minor>`, `latest`; linux/amd64 + linux/arm64) | `.github/workflows/distribution.yml`, `scripts/container_smoke_test.sh` |
+| C ABI header | `include/expressir.h` (59 `expr_*` functions); `/usr/local/include/expressir.h` in the image | `cargo test --test c_abi_header` |
+| C ABI cdylib | `cargo build --release --lib`; `/usr/local/lib/libexpressir.so` in the image | `cargo test --test c_express_abi` |
+| Homebrew formula | tap `expressir/tap` (`expressir/homebrew-tap`, `Formula/expressir.rb`), GitHub release asset `expressir.rb`, in-tree template `packaging/homebrew/expressir.rb` | `scripts/update_homebrew_formula.sh --check`, `brew style`, `brew install` + `brew test` smoke on macOS and Linux in `distribution.yml` |
+| Release binaries | GitHub release assets for the legacy `v0.x` tag line only | `binaries` job in `.github/workflows/release.yml` |
 
-No release or version bump happens in this repository for distribution
-artifacts; the header and formula track the crate version that
-release-plz tags.
+Every artifact tracks the crate version that release-plz tags
+(`v<version>`); the container image and the published Homebrew formula are
+regenerated from the release tag by `.github/workflows/distribution.yml`
+(see [Versioning and release automation](#versioning-and-release-automation)).
+
+## Installing
+
+### Container image (GHCR)
+
+```sh
+docker pull ghcr.io/expressir/expressir-rs:2.5.37
+docker run --rm ghcr.io/expressir/expressir-rs:2.5.37 version
+# expressir 2.5.37
+
+docker run --rm ghcr.io/expressir/expressir-rs:2.5.37 help
+
+# Parse a schema from the mounted working directory
+docker run --rm -v "$PWD:/work" ghcr.io/expressir/expressir-rs:2.5.37 parse /work/schema.exp
+
+# Format from stdin (no volume mount needed)
+cat schema.exp | docker run --rm -i ghcr.io/expressir/expressir-rs:2.5.37 format -
+```
+
+Tags:
+
+- `2.5.37` — one immutable tag per release (`<version>`, without the `v`);
+- `2.5` — the latest release on the `<major>.<minor>` line;
+- `latest` — the latest stable release (not moved by prerelease versions).
+
+The manifest lists both `linux/amd64` and `linux/arm64`. The runtime is
+`debian:bookworm-slim` running as the non-root `expressir` user (uid/gid
+10001) with the CLI at `/usr/local/bin/expressir`, the header at
+`/usr/local/include/expressir.h`, and the cdylib at
+`/usr/local/lib/libexpressir.so` (registered with `ldconfig`). The workdir
+is `/work` and the entrypoint is `expressir`, so arguments after the image
+name are CLI subcommands. Bind-mounted output directories must be writable
+by uid 10001 (or run with `-u "$(id -u):$(id -g)"`).
+
+The GHCR package starts private on its first publish; the owner flips its
+visibility to public once (see [Owner one-time steps](#owner-one-time-steps)).
+
+### Homebrew formula
+
+The formula pins the immutable crates.io tarball of one version and builds
+the CLI with `cargo install` (`depends_on "rust" => :build`). It is
+published to the `expressir/tap` tap (`expressir/homebrew-tap`,
+`Formula/expressir.rb`) by the distribution workflow and attached to every
+GitHub release as `expressir.rb`.
+
+Once `expressir/homebrew-tap` exists and the release workflow has run:
+
+```sh
+brew tap expressir/tap
+brew trust expressir/tap                # Homebrew 7+ only; older brew has no trust step
+brew install expressir/tap/expressir
+brew test expressir/tap/expressir
+expressir version
+```
+
+Homebrew 7 no longer installs a formula from a bare path
+(`brew install --formula ./expressir.rb` is refused), so the fallback
+before the tap exists — and the recipe CI uses — is a throwaway local tap:
+
+```sh
+curl -fsSL -o expressir.rb \
+  https://github.com/expressir/expressir-rs/releases/download/v2.5.37/expressir.rb
+brew tap-new local/expressir --no-git
+cp expressir.rb "$(brew --repo local/expressir)/Formula/expressir.rb"
+brew trust local/expressir              # Homebrew 7+ only
+brew install local/expressir/expressir
+brew test local/expressir/expressir
+```
+
+The same two-step works for the in-tree template
+(`packaging/homebrew/expressir.rb`) in place of the release asset.
+
+### Cargo / crates.io
+
+```sh
+cargo install expressir --locked
+expressir version
+```
+
+The release workflow publishes the crate to crates.io: merging the
+release-plz release PR runs release-plz (crates.io trusted publishing; the
+owner registers the trusted publisher once on crates.io) and cuts the
+`v<version>` tag and GitHub release.
 
 ## CLI binary
 
@@ -24,13 +109,6 @@ dependencies:
 ```sh
 cargo build --release --bin expressir
 target/release/expressir help
-```
-
-Or install it from crates.io (the release workflow's manual
-`publish-crate` job publishes the crate):
-
-```sh
-cargo install expressir --locked
 ```
 
 Every subcommand reads EXPRESS (or Part 21) content from a file or `-`
@@ -61,8 +139,8 @@ expressir parse schema.exp | jq .schemas[0].name
 ```
 
 The release workflow's `binaries` job builds platform archives for the
-legacy `v0.x` tag line; v2.x tags are distributed through crates.io,
-the container image, and the Homebrew formula below.
+legacy `v0.x` tag line; v2.x tags are distributed through crates.io, the
+container image, and the Homebrew formula.
 
 ## C ABI and header
 
@@ -88,6 +166,12 @@ cargo build --release --lib
 # macOS:   target/release/libexpressir.dylib
 # Windows: target\release\expressir.dll
 ```
+
+The container image ships the Linux cdylib and the header at the standard
+prefix paths (`/usr/local/lib/libexpressir.so`,
+`/usr/local/include/expressir.h`), so C consumers can compile inside a
+container with `-I/usr/local/include -L/usr/local/lib -lexpressir`, or
+copy the header and library out of the image for a local build.
 
 The same `expr_*` symbols are also exported from the Python extension
 (`--features pyo3`) and the wasm surface, but those tiers carry their
@@ -167,18 +251,27 @@ regenerated header.
   creates the non-root `expressir` user (uid/gid 10001), and copies
   the CLI to `/usr/local/bin/expressir`, the cdylib to
   `/usr/local/lib/libexpressir.so`, and the header to
-  `/usr/local/include/expressir.h`.
+  `/usr/local/include/expressir.h`. It also stamps the OCI labels
+  (`org.opencontainers.image.source` links the GHCR package to this
+  repository; `org.opencontainers.image.version` comes from the
+  `EXPRESSIR_VERSION` build argument, default `dev`).
 
 ```sh
-docker build -t expressir .
-docker run --rm expressir version
-docker run --rm expressir help
+# Build the image of the checked-out crate version
+version="$(awk -F'"' '/^version = "/ { print $2; exit }' Cargo.toml)"
+docker build --build-arg EXPRESSIR_VERSION="$version" -t "expressir:$version" .
+docker run --rm "expressir:$version" version
+docker run --rm "expressir:$version" help
+
+# Run the full image smoke test (non-root identity, CLI/header/lib layout,
+# version, help, format/parse over stdin, and a read-only bind mount)
+scripts/container_smoke_test.sh "expressir:$version" "$version"
 
 # Parse a schema from the mounted working directory
-docker run --rm -v "$PWD:/work" expressir parse /work/schema.exp
+docker run --rm -v "$PWD:/work" "expressir:$version" parse /work/schema.exp
 
 # Format from stdin (no volume mount needed)
-cat schema.exp | docker run --rm -i expressir format -
+cat schema.exp | docker run --rm -i "expressir:$version" format -
 ```
 
 The workdir inside the image is `/work`, and the entrypoint is
@@ -188,9 +281,12 @@ uid 10001, so bind-mounted output directories must be writable by that
 user (or run with `-u "$(id -u):$(id -g)"`).
 
 `.dockerignore` keeps the build context to the crate inputs (no
-`target/`, tests, examples, or repository metadata). For multi-arch
-images, use `docker buildx build --platform linux/amd64,linux/arm64 -t
-expressir .`.
+`target/`, tests, examples, or repository metadata). The published
+multi-arch image is built natively per platform by
+`.github/workflows/distribution.yml` (no QEMU): one build job on
+`ubuntu-latest` for `linux/amd64`, one on `ubuntu-22.04-arm` for
+`linux/arm64`, each pushing by digest, then `docker buildx imagetools
+create` assembles the tagged manifest list.
 
 ## Homebrew
 
@@ -199,23 +295,162 @@ Linux. It builds the CLI from the released crates.io tarball with
 `cargo install` and a `rust` build dependency:
 
 ```ruby
-url "https://static.crates.io/crates/expressir/expressir-2.5.35.crate"
-sha256 "8c275028045275d99893658e1cf8221a64f1aeeac46d22dc1a6244752ab79f9d"
+url "https://static.crates.io/crates/expressir/expressir-2.5.37.crate"
+sha256 "541e1164b85f5ca66a4cea40fc8a59795056cfb5d25472c4fd2447a0161e4655"
 ```
 
-Install the template directly, or copy it into a tap (`Formula/expressir.rb`):
+`url` and `sha256` are never hand-edited: `scripts/update_homebrew_formula.sh`
+downloads the crates.io tarball for a version, verifies that its packaged
+`Cargo.toml` carries that version, and rewrites the pair (crates.io
+tarballs are immutable, so the checksum is stable for a version):
 
 ```sh
-brew install --formula ./packaging/homebrew/expressir.rb
-brew test expressir
-brew uninstall expressir
+scripts/update_homebrew_formula.sh 2.5.37   # rewrite packaging/homebrew/expressir.rb
+scripts/update_homebrew_formula.sh --check  # verify the in-tree pin against crates.io
+```
+
+Writing elsewhere (used by the release workflow to build the tap formula):
+
+```sh
+scripts/update_homebrew_formula.sh 2.5.37 --output /tmp/expressir.rb
 ```
 
 The formula's test block runs `expressir version` and formats a small
-schema. The `head` stanza builds from `main`. For each release, bump
-`url` and `sha256` to the new crates.io tarball (crates.io versions are
-immutable, so the checksum is stable for that version); the template
-tracks the crate version release-plz tags.
+schema. The `head` stanza builds from `main`.
+
+### Published formula and the tap
+
+`expressir/homebrew-tap` (tap name `expressir/tap`) carries
+`Formula/expressir.rb`. It is a separate repository so that formula
+publishes do not add commits to `expressir-rs` main — release-plz runs
+with `release_always = true`, so any main commit would queue a new patch
+release. The in-tree template therefore stays the starting point for every
+release; the workflow regenerates the release formula from it and the
+in-tree file is refreshed by running the script when convenient:
+
+```sh
+scripts/update_homebrew_formula.sh "$(awk -F'"' '/^version = "/ { print $2; exit }' Cargo.toml)"
+```
+
+Install paths:
+
+```sh
+# Published tap (once expressir/homebrew-tap exists)
+brew tap expressir/tap
+brew trust expressir/tap                    # Homebrew 7+ only
+brew install expressir/tap/expressir
+brew test expressir/tap/expressir
+
+# Tap-less: a throwaway local tap around the release asset
+curl -fsSL -o expressir.rb \
+  https://github.com/expressir/expressir-rs/releases/download/v2.5.37/expressir.rb
+brew tap-new local/expressir --no-git
+cp expressir.rb "$(brew --repo local/expressir)/Formula/expressir.rb"
+brew trust local/expressir                  # Homebrew 7+ only
+brew install local/expressir/expressir
+brew test local/expressir/expressir
+```
+
+Homebrew 7 refuses to load formulae from paths or URLs
+(`brew install --formula ./expressir.rb`), which is why both paths go
+through a tap. `brew trust` accepts the third-party tap non-interactively;
+on Homebrew 6 and earlier the command does not exist and no trust step is
+needed.
+
+## Versioning and release automation
+
+The release train is:
+
+1. A push to `main` runs `.github/workflows/release.yml`: the P21
+   compile-parity gate runs, then release-plz opens (or updates) the
+   release PR with the next version and changelog.
+2. Merging the release PR pushes the release commit to `main`; release-plz
+   publishes the crate to crates.io, creates the GitHub release, and
+   pushes the tag `v<version>` whose name matches the `Cargo.toml`
+   version.
+3. The tag push triggers two fan-outs:
+   - `.github/workflows/core-tag-fanout.yml` bumps the `expressir-rs`
+     submodule in `expressir-py` and `expressir-ts`;
+   - `.github/workflows/distribution.yml` publishes the container image
+     and the Homebrew formula described below.
+
+### Distribution workflow (`distribution.yml`)
+
+`resolve` validates the tag (the tagged `Cargo.toml` version must equal
+`v<version>`, so legacy `v0.1.x` ext-pin tags skip the fan-out), then:
+
+- **Container image** (`container-build` → `container-manifest` →
+  `container-published-smoke`):
+  - builds `linux/amd64` on `ubuntu-latest` and `linux/arm64` on
+    `ubuntu-22.04-arm`, pushing each by digest to
+    `ghcr.io/expressir/expressir-rs` (the OCI labels carry the repository
+    source, version, and commit);
+  - smoke tests each pushed digest with
+    `scripts/container_smoke_test.sh` (non-root uid 10001, CLI + header +
+    cdylib, `version`, `help`, `format`/`parse`, bind mount);
+  - assembles the multi-arch manifest with tags `<version>`,
+    `<major>.<minor>`, and `latest` (prerelease versions do not move
+    `latest`), then asserts both platforms are in the manifest;
+  - pulls `<version>` from GHCR and repeats the smoke test on both
+    architectures.
+- **Homebrew formula** (`formula-generate` → `formula-smoke` →
+  `formula-publish` → `tap-smoke`):
+  - `formula-generate` runs `scripts/update_homebrew_formula.sh <version>`
+    (waiting up to 10 minutes for the crates.io tarball to appear after
+    the tag) and uploads the generated formula as an artifact;
+  - `formula-smoke` installs the generated formula through a throwaway
+    `local/expressir-smoke` tap with `brew style`, `brew install`, and
+    `brew test` on `macos-latest` and `ubuntu-latest`, then checks
+    `expressir version` and `expressir format`;
+  - `formula-publish` attaches `expressir.rb` to the `v<version>` GitHub
+    release and, when `expressir/homebrew-tap` exists, commits and pushes
+    `Formula/expressir.rb` there (idempotent: a re-run for the same
+    version with identical content is a no-op);
+  - `tap-smoke` installs `expressir/tap/expressir` from the published tap
+    on `macos-latest` and `ubuntu-latest` and repeats the test.
+
+The workflow does not run on a schedule and does not depend on any secret
+other than the existing tokens: `GITHUB_TOKEN` (GHCR push, release asset
+upload, pull smoke tests) and `EXPRESSIR_CI_PAT_TOKEN` (push to the tap
+repository).
+
+Pull requests touching `.github/workflows/distribution.yml`, `Dockerfile`,
+`.dockerignore`, `packaging/homebrew/expressir.rb`, the two distribution
+scripts, or this guide run the same builds and smoke tests without
+logging in or publishing: both container platforms build with `load: true`
+and are smoke tested locally, and the in-tree formula is checked against
+crates.io and installed/`brew test`ed on macOS and Linux.
+
+### Replaying or rehearsing a release
+
+```sh
+# Re-run distribution for an existing release tag (e.g. the first publish
+# after this workflow lands, or to repair a failed publish)
+gh workflow run distribution.yml -f tag=v2.5.37
+
+# Rehearse the build and smoke tests without pushing the image or formula
+gh workflow run distribution.yml -f tag=v2.5.37 -f skip_publish=true
+```
+
+A manual dispatch builds the container image from the source tree of the
+tag input while running the workflow's scripts from the ref the dispatch
+is started on (`main`), so older release tags publish faithfully even
+after the distribution steps evolve.
+
+### Owner one-time steps
+
+- **Tap repository**: create the public `expressir/homebrew-tap`
+  repository (an empty repository with a `main` branch is enough; the
+  workflow creates `Formula/expressir.rb` on the first publish) and make
+  sure `EXPRESSIR_CI_PAT_TOKEN` can push to it. Until the repository
+  exists, `formula-publish` emits a notice, skips the tap push, and the
+  formula is still attached to the GitHub release as `expressir.rb`.
+- **GHCR visibility**: the first push creates the
+  `ghcr.io/expressir/expressir-rs` package as private. After the first
+  publish (or on the following release), set the package visibility to
+  public in the package settings
+  (`https://github.com/orgs/expressir/packages/container/expressir-rs/settings`)
+  so anonymous `docker pull` works.
 
 ## Verification
 
@@ -225,5 +460,20 @@ cargo test --test c_express_abi     # C ABI behavior smoke test
 cargo test --test cli_binary        # CLI subcommands through the binary
 cargo clippy --all-targets
 cargo fmt --all --check
+
 ruby -c packaging/homebrew/expressir.rb
+brew style packaging/homebrew/expressir.rb
+scripts/update_homebrew_formula.sh --check
+
+version="$(awk -F'"' '/^version = "/ { print $2; exit }' Cargo.toml)"
+docker build --build-arg EXPRESSIR_VERSION="$version" -t "expressir:$version" .
+scripts/container_smoke_test.sh "expressir:$version" "$version"
+
+bash -n scripts/update_homebrew_formula.sh scripts/container_smoke_test.sh
+actionlint .github/workflows/distribution.yml   # if actionlint is installed
 ```
+
+`scripts/container_smoke_test.sh` also takes a third argument with the
+expected `uname -m` inside the container (`x86_64` for `linux/amd64`,
+`aarch64` for `linux/arm64`); the workflow passes it so each platform leg
+proves the manifest resolved to its own architecture.

@@ -29,6 +29,29 @@ path.
   (regenerate with `bundle exec rake expressir:grammar:dump`; CI fails
   on drift)
 
+## Interop emitters and vertical profiles
+
+`src/interop.rs` carries the interop writers over the model-hash wire:
+OWL 2 Turtle, JSON Schema 2020-12, the interface GraphViz DOT, and the
+SHACL 1.0 shapes graph with its JSON-LD serialization and JSON-LD
+`@context` (`shacl_json`, `shacl_jsonld_json`, `jsonld_context_json`,
+`shacl_export_json`). The SHACL and JSON-LD emitters match the Ruby
+`Expressir::Interop::Shacl` / `Expressir::Interop::JsonLd` output
+byte-for-byte (`tests/interop_shacl.rs` golden gate and the
+`tests/interop_parity.rs` corpus gate) and are exposed on the C ABI
+(`expr_shacl`, `expr_jsonld`), the PyO3 module (`shacl`, `jsonld`), the
+wasm surface (`shacl`, `jsonld`) and the CLI (`shacl`, `jsonld`).
+
+The 2027 vertical profiles (`dpp-espr`, `ap242`, `ifc`) are intentionally
+orchestration: the manifests (`profiles/*.yaml`) and the
+`Expressir::Profiles::Runner` (YAML loading, report rendering, artifact
+files and the clause-cited validation receipt) stay in the Ruby/CLI
+tier, while every core primitive they run — checker and dialect checks,
+P21 validation, P28 XSD/uos, and the JSON Schema/OWL/SHACL/JSON-LD
+exports — is available on every tier. See
+[docs/distribution.md](docs/distribution.md#shacl-json-ld-and-vertical-profiles)
+for the boundary and the per-tier surface.
+
 The Ruby builder quirks that are observable in the wire shape are
 mirrored deliberately and documented in code — see the parity spec in
 the expressir repository (`parser_core_parity_spec`).
@@ -49,7 +72,7 @@ artifacts:
 
 - `expressir` CLI binary (`cargo build --release --bin expressir` /
   `cargo install expressir --locked` from crates.io)
-- C ABI header `include/expressir.h` (59 `expr_*` functions, opaque
+- C ABI header `include/expressir.h` (61 `expr_*` functions, opaque
   `ExprSession`/`ExprSet`/`ExprBatch` handles), generated with cbindgen
   via `scripts/gen_c_header.sh` and gated by `cargo test --test c_abi_header`
 - container image `ghcr.io/expressir/expressir-rs` (linux/amd64 +

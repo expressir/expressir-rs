@@ -466,6 +466,103 @@ fn c_abi_interop_surfaces() {
         "owl NULL schema",
     );
 
+    // SHACL 1.0 shapes graph: NULL base_iri/format select the defaults;
+    // the format selector covers turtle, jsonld and context.
+    let shacl = take(abi::expr_shacl(
+        feed(&schema).as_ptr(),
+        std::ptr::null(),
+        std::ptr::null(),
+        1,
+    ));
+    assert_eq!(
+        shacl,
+        expressir::interop::shacl_export_json(&schema, "", "", true).unwrap()
+    );
+    assert!(
+        shacl.contains("@prefix sh: <http://www.w3.org/ns/shacl#> ."),
+        "{shacl}"
+    );
+    assert!(shacl.contains("ex:thingShape a sh:NodeShape"), "{shacl}");
+    assert!(shacl.contains("sh:path ex:tint"), "{shacl}");
+    assert!(shacl.contains("sh:in ( \"red\" \"green\" )"), "{shacl}");
+    let shacl_jsonld = take(abi::expr_shacl(
+        feed(&schema).as_ptr(),
+        feed("https://example.org/x#").as_ptr(),
+        feed("jsonld").as_ptr(),
+        1,
+    ));
+    assert_eq!(
+        shacl_jsonld,
+        expressir::interop::shacl_jsonld_json(&schema, "https://example.org/x#", true).unwrap()
+    );
+    assert!(
+        shacl_jsonld.contains("\"ex\": \"https://example.org/x#\""),
+        "{shacl_jsonld}"
+    );
+    let shacl_compact = take(abi::expr_shacl(
+        feed(&schema).as_ptr(),
+        feed("https://example.org/x#").as_ptr(),
+        feed("jsonld").as_ptr(),
+        0,
+    ));
+    assert!(!shacl_compact.contains('\n'), "{shacl_compact}");
+    let context = take(abi::expr_shacl(
+        feed(&schema).as_ptr(),
+        std::ptr::null(),
+        feed("context").as_ptr(),
+        1,
+    ));
+    assert_eq!(
+        context,
+        expressir::interop::jsonld_context_json(&schema, "", true).unwrap()
+    );
+    assert!(context.contains("\"@vocab\""), "{context}");
+    assert!(context.contains("\"thing\": \"ex:thing\""), "{context}");
+    // expr_jsonld is the JSON-LD @context emitter.
+    let jsonld = take(abi::expr_jsonld(
+        feed(&schema).as_ptr(),
+        std::ptr::null(),
+        1,
+    ));
+    assert_eq!(jsonld, context);
+    let jsonld_iri = take(abi::expr_jsonld(
+        feed(&schema).as_ptr(),
+        feed("https://example.org/x#").as_ptr(),
+        0,
+    ));
+    assert_eq!(
+        jsonld_iri,
+        expressir::interop::jsonld_context_json(&schema, "https://example.org/x#", false).unwrap()
+    );
+    assert!(!jsonld_iri.contains('\n'), "{jsonld_iri}");
+    let err = expect_error(
+        abi::expr_shacl(
+            feed(&schema).as_ptr(),
+            std::ptr::null(),
+            feed("yaml").as_ptr(),
+            1,
+        ),
+        "shacl bad format",
+    );
+    assert!(err.contains("unsupported format 'yaml'"), "{err}");
+    expect_error(
+        abi::expr_shacl(
+            feed("{not json").as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            1,
+        ),
+        "shacl malformed",
+    );
+    expect_error(
+        abi::expr_shacl(std::ptr::null(), std::ptr::null(), std::ptr::null(), 1),
+        "shacl NULL schema",
+    );
+    expect_error(
+        abi::expr_jsonld(std::ptr::null(), std::ptr::null(), 1),
+        "jsonld NULL schema",
+    );
+
     // Interface GraphViz DOT over a resolved repository wire.
     const TWO_SCHEMAS: &str = "SCHEMA base;\n  ENTITY b;\n  END_ENTITY;\nEND_SCHEMA;\nSCHEMA user_schema;\n  USE FROM base;\n  ENTITY u;\n  END_ENTITY;\nEND_SCHEMA;\n";
     let wire = take(abi::expr_parse_schema(feed(TWO_SCHEMAS).as_ptr()));

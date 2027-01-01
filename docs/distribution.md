@@ -8,7 +8,7 @@ published container image, and the Homebrew formula.
 | --- | --- | --- |
 | CLI binary | crates.io (`cargo install expressir --locked`), `src/bin/expressir.rs` | `cargo test --test cli_binary` |
 | Container image | `ghcr.io/expressir/expressir-rs` (tags `<version>`, `<major>.<minor>`, `latest`; linux/amd64 + linux/arm64) | `.github/workflows/distribution.yml`, `scripts/container_smoke_test.sh` |
-| C ABI header | `include/expressir.h` (59 `expr_*` functions); `/usr/local/include/expressir.h` in the image | `cargo test --test c_abi_header` |
+| C ABI header | `include/expressir.h` (61 `expr_*` functions); `/usr/local/include/expressir.h` in the image | `cargo test --test c_abi_header` |
 | C ABI cdylib | `cargo build --release --lib`; `/usr/local/lib/libexpressir.so` in the image | `cargo test --test c_express_abi` |
 | Homebrew formula | tap `expressir/tap` (`expressir/homebrew-tap`, `Formula/expressir.rb`), GitHub release asset `expressir.rb`, in-tree template `packaging/homebrew/expressir.rb` | `scripts/update_homebrew_formula.sh --check`, `brew style`, `brew install` + `brew test` smoke on macOS and Linux in `distribution.yml` |
 | Release binaries | GitHub release assets for the legacy `v0.x` tag line only | `binaries` job in `.github/workflows/release.yml` |
@@ -127,6 +127,8 @@ expressir p21-write <input>        the verbatim Part 21 round trip
 expressir xref <schema> <p21>      the eengine-style cross-reference report
 expressir owl <input>              the OWL 2 Turtle rendering
 expressir json-schema <input>      the JSON Schema 2020-12 document
+expressir shacl <input> [format]   the SHACL 1.0 shapes graph (turtle/jsonld/context)
+expressir jsonld <input>           the JSON-LD @context document
 expressir version                  the engine version
 expressir help                     the usage text
 ```
@@ -145,7 +147,7 @@ container image, and the Homebrew formula.
 ## C ABI and header
 
 `include/expressir.h` declares the stable JSON-in/JSON-out C ABI
-(expressir#620) exported from `src/ffi/c_express.rs`: all 59 `expr_*`
+(expressir#620) exported from `src/ffi/c_express.rs`: all 61 `expr_*`
 entry points, the `ExprSession`, `ExprSet`, and `ExprBatch` opaque
 handle types, `expr_string_free`, and `expr_last_error`. The header
 also carries the error contract:
@@ -239,6 +241,78 @@ symbol is missing or extra, when an arity, parameter name/type, or
 return type differs, or when the opaque handle typedefs drift. Any new
 `#[no_mangle] extern "C" fn expr_*` must land together with the
 regenerated header.
+
+## SHACL, JSON-LD and vertical profiles
+
+The SHACL 1.0 shapes graph and JSON-LD context emitters (expressir#1093)
+are implemented in the Rust core (`src/interop.rs`) with byte-for-byte
+parity against the Ruby `Expressir::Interop::Shacl` and
+`Expressir::Interop::JsonLd` exporters, and exposed on every tier:
+
+| Tier | Surface |
+| --- | --- |
+| Rust core | `interop::shacl_json(schema_json, base_iri)` (Turtle), `interop::shacl_jsonld_json(schema_json, base_iri, pretty)`, `interop::jsonld_context_json(schema_json, base_iri, pretty)`, `interop::shacl_export_json(schema_json, base_iri, format, pretty)` |
+| C ABI | `expr_shacl(schema_json, base_iri, format, pretty)`, `expr_jsonld(schema_json, base_iri, pretty)` |
+| PyO3 | `shacl(schema_json, base_iri=None, format=None, pretty=True)`, `jsonld(schema_json, base_iri=None, pretty=True)` |
+| wasm | `shacl(schema_json, base_iri, format, pretty)`, `jsonld(schema_json, base_iri, pretty)` |
+| CLI | `expressir shacl <input> [format]`, `expressir jsonld <input>` |
+
+Options and errors:
+
+- `base_iri` NULL / `None` / empty selects the shared RDF-family default
+  `https://expressir.org/owl/{schema.id}#`; an explicit value overrides
+  it for all three exports (matching `expressir export-shacl
+  --base-iri`).
+- `format` selects the emitter: `turtle` (or NULL / empty, the default)
+  is the SHACL shapes graph in Turtle, `jsonld` the same shapes graph
+  serialized as JSON-LD, and `context` the JSON-LD `@context` document
+  (the same document `expr_jsonld` returns). Format names are
+  case-insensitive; an unknown format is an error (NULL + last_error on
+  the C ABI, `ExpressirError`/throw on Python/TS).
+- `pretty` (non-zero / `True`) selects pretty-printed JSON for the JSON
+  formats, matching the Ruby default; zero/`False` emits compact JSON.
+- The wire input may be a single schema node (what `expr_parse_schema`
+  yields in `schemas[0]`, like `expr_owl`/`expr_json_schema`) or an
+  ExpFile/repository wire (`{"schemas": [...]}`). In the ExpFile form
+  the first schema is rendered and its siblings resolve `USE FROM` /
+  `REFERENCE FROM` interface items exactly as the Ruby exporter does
+  through the schema's parent ExpFile; a lone schema node has no
+  siblings to resolve against.
+- Malformed JSON, a non-object input, an ExpFile with no schema, or an
+  unknown format returns the error contract's NULL/exception.
+
+Vertical profiles (`dpp-espr`, `ap242`, `ifc`) are intentionally
+orchestration over these primitives rather than a core export:
+
+- The manifests under `profiles/*.yaml` (standards, roadmap, checks,
+  artifacts, boundaries, fixtures, corpus hook) and the runner/report
+  (`Expressir::Profiles::Manifest`, `Runner`, `Report`) are Ruby/CLI
+  code in the `expressir` repository: YAML loading, filesystem corpus
+  discovery, artifact writing, the deterministic text/JSON report and
+  the clause-cited `ValidationReceipt` are host-side orchestration that
+  has no place in the JSON-in/JSON-out core ABI.
+- Every primitive the profile checks call is available on all tiers:
+  `checker`/`dialect` (`expr_check` with a dialect), P21 `p21`
+  (`expr_parse_population`, `expr_validate_population`,
+  `expr_validate_population_semantic`, `expr_type_population`), `p28`
+  (`expr_xsd_xml`, `expr_uos_xml`, `expr_uos_parse`), the `exports`
+  formats (`expr_json_schema`, `expr_owl`, `expr_shacl`,
+  `expr_jsonld`, `expr_xsd_xml`) and the profile fixtures' schemas. The
+  profile report's export artifacts (including `{schema}.shacl.ttl` and
+  `{schema}.jsonld.context.json`) therefore render byte-identically
+  from any tier.
+- Consumers that need profile execution outside Ruby invoke the
+  primitives above with the same manifest inputs and render their own
+  report; adding a profile manifest does not require a core change.
+
+Verification: `cargo test --test interop_shacl` checks the committed
+Ruby-generated goldens (default and explicit base IRI, pretty and
+compact JSON-LD, shapes and context, the three vertical-profile
+fixtures, the Annex H schema, a construct-rich schema and cross-schema
+interface resolution) plus option and error coverage without Ruby;
+`RUST_MIN_STACK=67108864 EXPRESSIR_DIR=<expressir checkout> cargo test
+--test interop_parity` replays the Ruby lane over every `.exp` fixture
+in the expressir corpus.
 
 ## Docker
 
@@ -457,6 +531,7 @@ after the distribution steps evolve.
 ```sh
 cargo test --test c_abi_header      # header drift gate (no cbindgen needed)
 cargo test --test c_express_abi     # C ABI behavior smoke test
+cargo test --test interop_shacl     # SHACL/JSON-LD Ruby-golden parity (no Ruby needed)
 cargo test --test cli_binary        # CLI subcommands through the binary
 cargo clippy --all-targets
 cargo fmt --all --check

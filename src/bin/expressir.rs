@@ -15,6 +15,8 @@
 //! - `xref <s> <p21>`    — the eengine-style cross-reference report
 //! - `owl <file>`        — the OWL 2 Turtle rendering
 //! - `json-schema <f>`   — the JSON Schema 2020-12 document
+//! - `shacl <file> [fmt]` — the SHACL 1.0 shapes graph (turtle/jsonld/context)
+//! - `jsonld <file>`     — the JSON-LD `@context` document
 //! - `version`           — the engine version
 
 use std::io::Read;
@@ -135,6 +137,15 @@ fn run(args: &[String]) -> Result<String, String> {
                 .ok_or("no schema in the wire")?;
             expressir::interop::json_schema_json(&schema.to_string())
         }
+        "shacl" => {
+            let wire = wire_of(input_path(rest, 0)?)?;
+            let format = rest.get(1).map(String::as_str).unwrap_or("turtle");
+            expressir::interop::shacl_export_json(&wire.to_string(), "", format, true)
+        }
+        "jsonld" => {
+            let wire = wire_of(input_path(rest, 0)?)?;
+            expressir::interop::jsonld_context_json(&wire.to_string(), "", true)
+        }
         other => Err(format!("unknown command '{other}' — run `expressir help`")),
     }
 }
@@ -167,6 +178,8 @@ COMMANDS:
     xref <schema> <p21>      the eengine-style cross-reference report
     owl <input>              the OWL 2 Turtle rendering
     json-schema <input>      the JSON Schema 2020-12 document
+    shacl <input> [format]   the SHACL 1.0 shapes graph (turtle/jsonld/context)
+    jsonld <input>           the JSON-LD @context document
     version                  the engine version
     help                     this message
 "#

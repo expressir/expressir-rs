@@ -5,3 +5,9 @@
 # a CRLF-converted input drifts from the baked expected trees.
 assets/p21/*.artifact.json -text
 assets/p21/fixtures/* -text
+
+# SHACL / JSON-LD golden outputs: the tests compare the Rust emitters
+# byte-for-byte against Ruby-generated text (LF), so checkout
+# line-ending conversion must never touch them (the windows runners
+# check text files out with CRLF by default).
+tests/fixtures/shacl/* -text

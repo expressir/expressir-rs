@@ -92,6 +92,17 @@ fn cli_exports() {
     assert!(ok && out.contains("@prefix"));
     let (out, _, ok) = run(&["json-schema", &path]);
     assert!(ok && out.contains("$defs"));
+    let (out, _, ok) = run(&["shacl", &path]);
+    assert!(ok && out.contains("@prefix sh: <http://www.w3.org/ns/shacl#> ."));
+    assert!(out.contains("a sh:NodeShape"));
+    let (out, _, ok) = run(&["shacl", &path, "jsonld"]);
+    assert!(ok && out.contains("\"@graph\""));
+    let (out, _, ok) = run(&["shacl", &path, "context"]);
+    assert!(ok && out.contains("\"@vocab\""));
+    let (out, _, ok) = run(&["jsonld", &path]);
+    assert!(ok && out.contains("\"@vocab\""));
+    let (_, err, ok) = run(&["shacl", &path, "yaml"]);
+    assert!(!ok && err.contains("unsupported format 'yaml'"));
 }
 
 #[test]

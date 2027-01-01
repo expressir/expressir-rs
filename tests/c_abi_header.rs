@@ -375,10 +375,11 @@ fn header_declares_exactly_the_exported_symbols() {
         extra.is_empty(),
         "include/expressir.h declares functions src/ffi/c_express.rs does not export: {extra:?}"
     );
-    // The ABI is additive (expressir-rs#314): the 59 entry points stay.
+    // The ABI is additive (expressir-rs#314): the 61 entry points
+    // (the 59 prior plus expr_shacl and expr_jsonld) stay.
     assert!(
-        rust.fns.len() >= 59,
-        "the C ABI lost exported functions: {} < 59",
+        rust.fns.len() >= 61,
+        "the C ABI lost exported functions: {} < 61",
         rust.fns.len()
     );
 }

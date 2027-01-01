@@ -193,6 +193,30 @@ char *expr_json_schema(const char *schema_json);
 // empty selects the default `<https://expressir.org/owl/{id}#>` IRI.
 char *expr_owl(const char *schema_json, const char *base_iri);
 
+// Renders a schema wire as a SHACL 1.0 shapes graph — the ruby
+// `Interop::Shacl.export` (`format` NULL, empty or `"turtle"`), its
+// JSON-LD serialization (`"jsonld"`), or the JSON-LD `@context`
+// document (`"context"`), mirroring `expressir export-shacl --format`.
+// `base_iri` NULL or empty selects the default
+// `<https://expressir.org/owl/{id}#>` IRI; `pretty` non-zero selects
+// pretty-printed JSON for the JSON formats (the ruby default). The
+// wire may be a schema node or an ExpFile/repository wire (the first
+// schema is rendered, the siblings resolve its `USE`/`REFERENCE FROM`
+// items).
+char *expr_shacl(const char *schema_json,
+                 const char *base_iri,
+                 const char *format,
+                 int32_t pretty);
+
+// Renders a schema wire as the JSON-LD `@context` document — the ruby
+// `Interop::JsonLd.export` (also `Interop::Shacl.export_context`).
+// `base_iri` NULL or empty selects the default
+// `<https://expressir.org/owl/{id}#>` IRI; `pretty` non-zero selects
+// pretty-printed JSON (the ruby default).
+char *expr_jsonld(const char *schema_json,
+                  const char *base_iri,
+                  int32_t pretty);
+
 // Renders the interface dependency GraphViz DOT text over a
 // repository wire — the ruby `Express::InterfaceDot#write`.
 // `root_schema` is the root schema's index in `schemas` (negative

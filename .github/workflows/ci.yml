@@ -154,3 +154,8 @@ jobs:
           RUST_MIN_STACK=67108864 EXPRESSIR_DIR=$PWD/expressir cargo test --release --test resolve_parity
       - run: |
           RUST_MIN_STACK=67108864 EXPRESSIR_DIR=$PWD/expressir cargo test --release --test formatter_flavor_parity
+      # The interop writers (#641, #1093): OWL, JSON Schema, SHACL
+      # (Turtle and JSON-LD), the JSON-LD context and the interface DOT
+      # replayed byte-for-byte against the ruby lane over the corpus.
+      - run: |
+          RUST_MIN_STACK=67108864 EXPRESSIR_DIR=$PWD/expressir cargo test --release --test interop_parity

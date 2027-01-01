@@ -320,6 +320,35 @@ pub fn owl_json(schema_json: String, base_iri: Option<String>) -> Result<String,
     crate::interop::owl_json(&schema_json, base_iri.as_deref().unwrap_or(""))
 }
 
+/// Renders a schema wire as a SHACL 1.0 shapes graph; `format` None or
+/// empty selects the Turtle shapes graph, `"jsonld"` the shapes graph
+/// as JSON-LD and `"context"` the JSON-LD `@context` document;
+/// `base_iri` None or empty selects the default IRI and `pretty`
+/// selects pretty-printed JSON.
+pub fn shacl_json(
+    schema_json: String,
+    base_iri: Option<String>,
+    format: Option<String>,
+    pretty: bool,
+) -> Result<String, String> {
+    crate::interop::shacl_export_json(
+        &schema_json,
+        base_iri.as_deref().unwrap_or(""),
+        format.as_deref().unwrap_or(""),
+        pretty,
+    )
+}
+
+/// Renders a schema wire as the JSON-LD `@context` document;
+/// `base_iri` None or empty selects the default IRI.
+pub fn jsonld_json(
+    schema_json: String,
+    base_iri: Option<String>,
+    pretty: bool,
+) -> Result<String, String> {
+    crate::interop::jsonld_context_json(&schema_json, base_iri.as_deref().unwrap_or(""), pretty)
+}
+
 /// Renders the interface dependency GraphViz DOT text over a
 /// repository wire; `options_json` None or empty selects the ruby
 /// defaults (expressir-rs#294).
@@ -627,6 +656,25 @@ mod bindings {
     #[wasm_bindgen]
     pub fn owl(schema_json: String, base_iri: Option<String>) -> Result<String, String> {
         super::owl_json(schema_json, base_iri)
+    }
+
+    #[wasm_bindgen]
+    pub fn shacl(
+        schema_json: String,
+        base_iri: Option<String>,
+        format: Option<String>,
+        pretty: bool,
+    ) -> Result<String, String> {
+        super::shacl_json(schema_json, base_iri, format, pretty)
+    }
+
+    #[wasm_bindgen]
+    pub fn jsonld(
+        schema_json: String,
+        base_iri: Option<String>,
+        pretty: bool,
+    ) -> Result<String, String> {
+        super::jsonld_json(schema_json, base_iri, pretty)
     }
 
     #[wasm_bindgen]

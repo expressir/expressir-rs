@@ -1,8 +1,12 @@
-//! Rust-vs-Ruby interop parity (expressir#641): OWL 2 Turtle,
-//! JSON Schema 2020-12 and the interface GraphViz emitter. The Ruby
-//! lane runs `Interop::Owl.export` / `Interop::JsonSchema.export` /
+//! Rust-vs-Ruby interop parity (expressir#641, expressir#1093): OWL 2
+//! Turtle, JSON Schema 2020-12, the SHACL 1.0 shapes graph (Turtle and
+//! JSON-LD), the JSON-LD `@context`, and the interface GraphViz
+//! emitter. The Ruby lane runs `Interop::Owl.export` /
+//! `Interop::JsonSchema.export` / `Interop::Shacl` / `Interop::JsonLd` /
 //! `Express::InterfaceDot#write` over hydrated wires; the rs lane
-//! replays `interop::{owl_json, json_schema_json, interface_dot}`.
+//! replays `interop::{owl_json, json_schema_json, shacl_export_json,
+//! interface_dot}` over the same wire (the SHACL/JSON-LD entries render
+//! the wire's first schema with its siblings as the interface scope).
 //! Skipped without EXPRESSIR_DIR.
 
 use std::path::{Path, PathBuf};
@@ -28,6 +32,14 @@ request["files"].each do |path, wire|
     if schema
       row["owl"] = Expressir::Interop::Owl.export(schema, base_iri: "https://gate.example/x#")
       row["json_schema"] = JSON.generate(Expressir::Interop::JsonSchema.export(schema))
+      row["shacl"] = Expressir::Interop::Shacl.export(schema, base_iri: "https://gate.example/x#")
+      row["shacl_default"] = Expressir::Interop::Shacl.export(schema)
+      row["shacl_jsonld"] = Expressir::Interop::Shacl.export_jsonld(schema, base_iri: "https://gate.example/x#")
+      row["shacl_jsonld_default"] = Expressir::Interop::Shacl.export_jsonld(schema)
+      row["shacl_jsonld_compact"] = Expressir::Interop::Shacl.export_jsonld(schema, base_iri: "https://gate.example/x#", pretty: false)
+      row["jsonld_context"] = Expressir::Interop::JsonLd.export(schema, base_iri: "https://gate.example/x#")
+      row["jsonld_context_default"] = Expressir::Interop::JsonLd.export(schema)
+      row["jsonld_context_compact"] = Expressir::Interop::JsonLd.export(schema, base_iri: "https://gate.example/x#", pretty: false)
     end
     if model.schemas.length > 1
       repository = Expressir::Model::Repository.new(schemas: model.schemas)
@@ -196,6 +208,54 @@ fn run_parity() {
             let expected_value: Value = serde_json::from_str(expected).unwrap_or(Value::Null);
             if actual_value != expected_value {
                 mismatches.push(format!("{key}/json_schema: structures differ"));
+            }
+        }
+
+        for (key_name, format, base, pretty) in [
+            ("shacl", "turtle", "https://gate.example/x#", true),
+            ("shacl_default", "turtle", "", true),
+            ("shacl_jsonld", "jsonld", "https://gate.example/x#", true),
+            ("shacl_jsonld_default", "jsonld", "", true),
+            (
+                "shacl_jsonld_compact",
+                "jsonld",
+                "https://gate.example/x#",
+                false,
+            ),
+            ("jsonld_context", "context", "https://gate.example/x#", true),
+            ("jsonld_context_default", "context", "", true),
+            (
+                "jsonld_context_compact",
+                "context",
+                "https://gate.example/x#",
+                false,
+            ),
+        ] {
+            let Some(expected) = row[key_name].as_str() else {
+                continue;
+            };
+            let actual = match expressir::interop::shacl_export_json(
+                &wire.to_string(),
+                base,
+                format,
+                pretty,
+            ) {
+                Ok(text) => text,
+                Err(message) => format!("ERROR {message}"),
+            };
+            compared += 1;
+            if actual != expected {
+                mismatches.push(format!(
+                    "{key}/{key_name}: rust {} bytes / ruby {} bytes — first diff at {}",
+                    actual.len(),
+                    expected.len(),
+                    actual
+                        .as_bytes()
+                        .iter()
+                        .zip(expected.as_bytes().iter())
+                        .position(|(a, b)| a != b)
+                        .unwrap_or(actual.len().min(expected.len()))
+                ));
             }
         }
 

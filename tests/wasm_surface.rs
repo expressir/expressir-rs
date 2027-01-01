@@ -574,3 +574,52 @@ fn session_state_surface() {
     // New rejects unparsable sources.
     assert!(wasm::SessionState::new("not express at all".to_string()).is_err());
 }
+
+#[test]
+fn shacl_and_jsonld_surfaces() {
+    let wire = wasm::wire_schema_json(SCHEMA.to_string()).expect("wire parse");
+    let turtle = wasm::shacl_json(wire.clone(), None, None, true).expect("shacl");
+    assert!(
+        turtle.contains("@prefix sh: <http://www.w3.org/ns/shacl#> ."),
+        "{turtle}"
+    );
+    assert!(turtle.contains("ex:eShape a sh:NodeShape"), "{turtle}");
+    let custom = wasm::shacl_json(
+        wire.clone(),
+        Some("https://example.org/x#".to_string()),
+        Some("turtle".to_string()),
+        true,
+    )
+    .expect("shacl custom base");
+    assert!(
+        custom.contains("@prefix ex: <https://example.org/x#> ."),
+        "{custom}"
+    );
+    let jsonld = wasm::shacl_json(wire.clone(), None, Some("jsonld".to_string()), true)
+        .expect("shacl jsonld");
+    assert!(jsonld.contains("\"@graph\": ["), "{jsonld}");
+    let compact = wasm::shacl_json(wire.clone(), None, Some("jsonld".to_string()), false)
+        .expect("shacl compact");
+    assert!(!compact.contains('\n'), "{compact}");
+    let context = wasm::jsonld_json(wire.clone(), None, true).expect("jsonld");
+    assert_eq!(
+        context,
+        expressir::interop::jsonld_context_json(&wire, "", true).unwrap()
+    );
+    assert!(context.contains("\"@vocab\""), "{context}");
+    assert!(context.contains("\"a\": \"ex:a\""), "{context}");
+    let custom_context = wasm::jsonld_json(
+        wire.clone(),
+        Some("https://example.org/x#".to_string()),
+        false,
+    )
+    .expect("jsonld custom");
+    assert!(
+        custom_context.contains("\"@vocab\":\"https://example.org/x#\""),
+        "{custom_context}"
+    );
+    let err = wasm::shacl_json(wire, None, Some("yaml".to_string()), true).unwrap_err();
+    assert!(err.contains("unsupported format 'yaml'"), "{err}");
+    assert!(wasm::shacl_json("{not json".to_string(), None, None, true).is_err());
+    assert!(wasm::jsonld_json("{not json".to_string(), None, true).is_err());
+}

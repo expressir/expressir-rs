@@ -411,6 +411,64 @@ fn owl(py: Python<'_>, schema_json: &str, base_iri: Option<&str>) -> PyResult<St
     })
 }
 
+/// Renders a schema wire as a SHACL 1.0 shapes graph; `format` None or
+/// empty selects the Turtle shapes graph (the ruby `Interop::Shacl`
+/// default), `"jsonld"` the shapes graph as JSON-LD and `"context"`
+/// the JSON-LD `@context` document. `base_iri` None selects the
+/// default IRI; `pretty` selects pretty-printed JSON.
+#[pyfunction(signature = (schema_json, base_iri = None, format = None, pretty = true))]
+fn shacl(
+    py: Python<'_>,
+    schema_json: &str,
+    base_iri: Option<&str>,
+    format: Option<&str>,
+    pretty: bool,
+) -> PyResult<String> {
+    let schema_json = cstr(schema_json)?;
+    let base_iri = base_iri.map(cstr).transpose()?;
+    let format = format.map(cstr).transpose()?;
+    py.detach(|| {
+        let base_iri = base_iri
+            .as_ref()
+            .map_or(std::ptr::null(), |iri| iri.as_ptr());
+        let format = format
+            .as_ref()
+            .map_or(std::ptr::null(), |format| format.as_ptr());
+        Out(abi::expr_shacl(
+            schema_json.as_ptr(),
+            base_iri,
+            format,
+            flag(pretty),
+        ))
+        .take()
+    })
+}
+
+/// Renders a schema wire as the JSON-LD `@context` document; `base_iri`
+/// None selects the default IRI and `pretty` selects pretty-printed
+/// JSON.
+#[pyfunction(signature = (schema_json, base_iri = None, pretty = true))]
+fn jsonld(
+    py: Python<'_>,
+    schema_json: &str,
+    base_iri: Option<&str>,
+    pretty: bool,
+) -> PyResult<String> {
+    let schema_json = cstr(schema_json)?;
+    let base_iri = base_iri.map(cstr).transpose()?;
+    py.detach(|| {
+        let base_iri = base_iri
+            .as_ref()
+            .map_or(std::ptr::null(), |iri| iri.as_ptr());
+        Out(abi::expr_jsonld(
+            schema_json.as_ptr(),
+            base_iri,
+            flag(pretty),
+        ))
+        .take()
+    })
+}
+
 /// Renders the interface dependency GraphViz DOT text over a
 /// repository wire; `options_json` None selects the ruby defaults.
 #[pyfunction(signature = (repository_json, root_schema, options_json = None))]
@@ -883,6 +941,8 @@ fn expressir_native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(document_parse, m)?)?;
     m.add_function(wrap_pyfunction!(json_schema, m)?)?;
     m.add_function(wrap_pyfunction!(owl, m)?)?;
+    m.add_function(wrap_pyfunction!(shacl, m)?)?;
+    m.add_function(wrap_pyfunction!(jsonld, m)?)?;
     m.add_function(wrap_pyfunction!(interface_dot, m)?)?;
     m.add_function(wrap_pyfunction!(eval_expression, m)?)?;
     m.add_function(wrap_pyfunction!(eval_call, m)?)?;

@@ -760,6 +760,63 @@ pub extern "C" fn expr_owl(schema_json: *const c_char, base_iri: *const c_char) 
     }
 }
 
+/// Renders a schema wire as a SHACL 1.0 shapes graph — the ruby
+/// `Interop::Shacl.export` (`format` NULL, empty or `"turtle"`), its
+/// JSON-LD serialization (`"jsonld"`), or the JSON-LD `@context`
+/// document (`"context"`), mirroring `expressir export-shacl --format`.
+/// `base_iri` NULL or empty selects the default
+/// `<https://expressir.org/owl/{id}#>` IRI; `pretty` non-zero selects
+/// pretty-printed JSON for the JSON formats (the ruby default). The
+/// wire may be a schema node or an ExpFile/repository wire (the first
+/// schema is rendered, the siblings resolve its `USE`/`REFERENCE FROM`
+/// items).
+#[no_mangle]
+pub extern "C" fn expr_shacl(
+    schema_json: *const c_char,
+    base_iri: *const c_char,
+    format: *const c_char,
+    pretty: i32,
+) -> *mut c_char {
+    let Some(schema_json) = input(schema_json) else {
+        set_error("schema_json is NULL");
+        return std::ptr::null_mut();
+    };
+    let base_iri = input(base_iri).unwrap_or_default();
+    let format = input(format).unwrap_or_default();
+    match crate::interop::shacl_export_json(&schema_json, &base_iri, &format, pretty != 0) {
+        Ok(text) => out(text),
+        Err(err) => {
+            set_error(&err);
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// Renders a schema wire as the JSON-LD `@context` document — the ruby
+/// `Interop::JsonLd.export` (also `Interop::Shacl.export_context`).
+/// `base_iri` NULL or empty selects the default
+/// `<https://expressir.org/owl/{id}#>` IRI; `pretty` non-zero selects
+/// pretty-printed JSON (the ruby default).
+#[no_mangle]
+pub extern "C" fn expr_jsonld(
+    schema_json: *const c_char,
+    base_iri: *const c_char,
+    pretty: i32,
+) -> *mut c_char {
+    let Some(schema_json) = input(schema_json) else {
+        set_error("schema_json is NULL");
+        return std::ptr::null_mut();
+    };
+    let base_iri = input(base_iri).unwrap_or_default();
+    match crate::interop::jsonld_context_json(&schema_json, &base_iri, pretty != 0) {
+        Ok(text) => out(text),
+        Err(err) => {
+            set_error(&err);
+            std::ptr::null_mut()
+        }
+    }
+}
+
 /// Renders the interface dependency GraphViz DOT text over a
 /// repository wire — the ruby `Express::InterfaceDot#write`.
 /// `root_schema` is the root schema's index in `schemas` (negative

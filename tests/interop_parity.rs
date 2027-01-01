@@ -5,8 +5,8 @@
 //! `Interop::JsonSchema.export` / `Interop::Shacl` / `Interop::JsonLd` /
 //! `Express::InterfaceDot#write` over hydrated wires; the rs lane
 //! replays `interop::{owl_json, json_schema_json, shacl_export_json,
-//! interface_dot}` over the same wire (the SHACL/JSON-LD entries render
-//! the wire's first schema with its siblings as the interface scope).
+//! interface_dot}` over the same wire (OWL, SHACL and JSON-LD render the
+//! wire's first schema with its siblings as the interface scope).
 //! Skipped without EXPRESSIR_DIR.
 
 use std::path::{Path, PathBuf};
@@ -175,13 +175,11 @@ fn run_parity() {
             .unwrap_or(Value::Null);
 
         if let Some(expected) = row["owl"].as_str() {
-            let actual = match expressir::interop::owl_json(
-                &schema.to_string(),
-                "https://gate.example/x#",
-            ) {
-                Ok(text) => text,
-                Err(message) => format!("ERROR {message}"),
-            };
+            let actual =
+                match expressir::interop::owl_json(&wire.to_string(), "https://gate.example/x#") {
+                    Ok(text) => text,
+                    Err(message) => format!("ERROR {message}"),
+                };
             compared += 1;
             if actual != expected {
                 mismatches.push(format!(

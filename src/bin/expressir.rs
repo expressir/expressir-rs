@@ -119,13 +119,7 @@ fn run(args: &[String]) -> Result<String, String> {
         }
         "owl" => {
             let wire = wire_of(input_path(rest, 0)?)?;
-            let schema = wire
-                .get("schemas")
-                .and_then(|s| s.as_array())
-                .and_then(|s| s.first())
-                .cloned()
-                .ok_or("no schema in the wire")?;
-            expressir::interop::owl_json(&schema.to_string(), "")
+            expressir::interop::owl_json(&wire.to_string(), "")
         }
         "json-schema" => {
             let wire = wire_of(input_path(rest, 0)?)?;

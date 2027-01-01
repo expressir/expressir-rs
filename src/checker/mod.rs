@@ -25,6 +25,12 @@ pub struct CheckerNote {
     pub severity: &'static str,
     pub schema: Option<String>,
     pub message: String,
+    /// JSON pointer of the offending model node in the checked wire —
+    /// the ruby checker's `Note#node` (every note site attaches one).
+    /// Not part of [`Self::to_json`] (the `validate check` finding
+    /// shape); the SARIF and receipt surfaces use it for source
+    /// locations (expressir#1102).
+    pub node: Option<String>,
 }
 
 /// `validate check`'s JSON finding shape.
@@ -413,12 +419,20 @@ impl<'a> Ctx<'a> {
         self.node(self.schema_ptr(i))
     }
 
-    pub fn note(&mut self, id: &str, severity: &'static str, schema: usize, message: String) {
+    pub fn note(
+        &mut self,
+        id: &str,
+        severity: &'static str,
+        schema: usize,
+        node: &str,
+        message: String,
+    ) {
         self.notes.push(CheckerNote {
             id: id.to_string(),
             severity,
             schema: Some(self.schemas[schema].1.clone()),
             message,
+            node: Some(node.to_string()),
         });
     }
 

@@ -60,18 +60,20 @@ impl<'a> Ctx<'a> {
     fn check_duplicates(&mut self, schema: usize) {
         let mut seen: HashMap<String, String> = HashMap::new();
         let node = self.schema(schema);
-        let _base = self.schema_ptr(schema).to_string();
+        let base = self.schema_ptr(schema).to_string();
         for coll in DECL_COLLECTIONS {
-            for decl in arr(node, coll).iter() {
+            for (j, decl) in arr(node, coll).iter().enumerate() {
                 let Some(id) = id_of(decl) else {
                     continue;
                 };
                 let key = safe_downcase(id);
                 if let Some(first) = seen.get(&key) {
+                    let decl_ptr = format!("{base}/{coll}/{j}");
                     self.note(
                         "check_duplicate_declaration",
                         "error",
                         schema,
+                        &decl_ptr,
                         format!("duplicate declaration '{id}' (also declared in {first})"),
                     );
                 } else {
@@ -123,6 +125,7 @@ impl<'a> Ctx<'a> {
                         "check_schema_interface_redundant",
                         "warning",
                         schema,
+                        &other_ptr,
                         format!("redundant {kind} interface to {target}"),
                     );
                 } else {
@@ -134,6 +137,7 @@ impl<'a> Ctx<'a> {
                         "check_schema_iface_resource_duplicate",
                         "warning",
                         schema,
+                        &other_ptr,
                         format!(
                             "duplicate resources {} on {kind} interface to {target}",
                             dup.join(", ")
@@ -147,6 +151,7 @@ impl<'a> Ctx<'a> {
                     "check_unresolved_ref",
                     "error",
                     schema,
+                    &iface_ptr,
                     format!("interface schema '{target}' not found"),
                 );
                 continue;
@@ -157,6 +162,7 @@ impl<'a> Ctx<'a> {
                         "check_unresolved_ref",
                         "error",
                         schema,
+                        &iface_ptr,
                         format!("interface resource '{name}' not in schema '{target}'"),
                     );
                     continue;
@@ -174,6 +180,7 @@ impl<'a> Ctx<'a> {
                     "check_interface_kind_restriction",
                     "error",
                     schema,
+                    &iface_ptr,
                     format!(
                         "interface resource '{name}' is a {tail}: {kind} resolves {} only",
                         kinds.join(", ")
@@ -302,10 +309,10 @@ impl<'a> Ctx<'a> {
                 note_id,
                 "error",
                 schema,
+                node_ptr,
                 format!("type '{id}' of '{name}' does not resolve to a type or entity"),
             );
         }
-        let _ = node_ptr;
     }
 
     fn check_entity_ref(
@@ -337,10 +344,10 @@ impl<'a> Ctx<'a> {
                 note_id,
                 "error",
                 schema,
+                node_ptr,
                 format!("entity '{id}' of '{name}' does not resolve to a type or entity"),
             );
         }
-        let _ = node_ptr;
     }
 
     // ---- self-schema-qualified literals (#125) ----
@@ -351,7 +358,7 @@ impl<'a> Ctx<'a> {
         let root = self.schema_ptr(schema).to_string();
         let mut literals = Vec::new();
         collect_strings(self.root, &root, &mut literals);
-        for (_literal_ptr, value) in literals {
+        for (literal_ptr, value) in literals {
             let lower = safe_downcase(&value);
             // Ruby matches with /\A prefix\.(.+)\z/i — `.` never
             // crosses a newline, so a suffix spanning one rejects the
@@ -371,6 +378,7 @@ impl<'a> Ctx<'a> {
                     "check_self_schema_reference",
                     "warning",
                     schema,
+                    &literal_ptr,
                     format!(
                         "self-qualified '{schema_id}.{item}' — '{item}' is local; drop the prefix"
                     ),
@@ -396,6 +404,7 @@ impl<'a> Ctx<'a> {
                         "check_self_schema_reference",
                         "warning",
                         schema,
+                        &literal_ptr,
                         format!(
                             "self-qualified '{schema_id}.{item}' — item is defined in '{source_id}'"
                         ),
@@ -422,6 +431,7 @@ impl<'a> Ctx<'a> {
                 "check_subtype_ref",
                 "error",
                 schema,
+                entity_ptr,
                 format!("ENTITY {entity_id}: subtype '{id}' not found"),
             );
             if self.find_type(schema, &id).is_some() {
@@ -429,6 +439,7 @@ impl<'a> Ctx<'a> {
                     "check_subtypeof_invalid",
                     "error",
                     schema,
+                    entity_ptr,
                     format!("ENTITY {entity_id}: subtype '{id}' is a TYPE, not an entity"),
                 );
             }
@@ -439,17 +450,19 @@ impl<'a> Ctx<'a> {
         self.check_where_rules(schema, entity_ptr, &rules_ptr);
         self.check_inverse_attributes(schema, entity_ptr);
         self.check_group_references(schema, entity_ptr);
-        for ur in arr(entity, "unique_rules").iter() {
+        for (j, ur) in arr(entity, "unique_rules").iter().enumerate() {
             let Some(id) = id_of(ur) else {
                 continue;
             };
             if unique_label_ok(id) {
                 continue;
             }
+            let ur_ptr = format!("{entity_ptr}/unique_rules/{j}");
             self.note(
                 "check_unique_name_pattern",
                 "warning",
                 schema,
+                &ur_ptr,
                 format!("ENTITY {entity_id}: UNIQUE label '{id}' is not UR<n>"),
             );
         }
@@ -474,6 +487,7 @@ impl<'a> Ctx<'a> {
                 "check_supertype_ref",
                 "error",
                 schema,
+                entity_ptr,
                 format!("ENTITY {entity_id}: supertype '{id}' not found"),
             );
         }
@@ -513,6 +527,7 @@ impl<'a> Ctx<'a> {
                     "check_subtype_cycle",
                     "error",
                     schema,
+                    start_ptr,
                     format!("ENTITY {start_id}: subtype inheritance cycle through '{id}'"),
                 );
                 cyclic = true;
@@ -556,6 +571,7 @@ impl<'a> Ctx<'a> {
                 "check_where_name_pattern",
                 "warning",
                 schema,
+                &rule_ptr,
                 format!("{owner_class} {owner_id}: WHERE label '{id}' is not WR<n>"),
             );
         }
@@ -597,6 +613,7 @@ impl<'a> Ctx<'a> {
                 "check_inverse_entity",
                 "error",
                 schema,
+                inv_ptr,
                 format!(
                     "ENTITY {entity_id}: INVERSE '{inv_id}' target '{target_id}' is not an entity"
                 ),
@@ -610,6 +627,7 @@ impl<'a> Ctx<'a> {
                 "check_inverse_attrib_ref",
                 "error",
                 schema,
+                inv_ptr,
                 format!("ENTITY {entity_id}: INVERSE '{inv_id}' names no attribute after FOR"),
             );
             return;
@@ -628,6 +646,7 @@ impl<'a> Ctx<'a> {
                 "check_inverse_attrib_ref",
                 "error",
                 schema,
+                inv_ptr,
                 format!(
                     "ENTITY {entity_id}: INVERSE '{inv_id}': entity '{owner_label}' has no attribute '{attr_id}'"
                 ),
@@ -644,6 +663,7 @@ impl<'a> Ctx<'a> {
                 "check_inverse_inverse",
                 "error",
                 schema,
+                inv_ptr,
                 format!(
                     "ENTITY {entity_id}: INVERSE '{inv_id}' pairs with '{owner_label}.{attr_id}', which is itself an INVERSE"
                 ),
@@ -657,6 +677,7 @@ impl<'a> Ctx<'a> {
                 "check_inverse_derive",
                 "error",
                 schema,
+                inv_ptr,
                 format!(
                     "ENTITY {entity_id}: INVERSE '{inv_id}' pairs with '{owner_label}.{attr_id}', which is a DERIVE"
                 ),
@@ -800,6 +821,7 @@ impl<'a> Ctx<'a> {
                     "qualified_attrib_group_not_ancestor",
                     "error",
                     schema,
+                    &group_ptr,
                     format!("ENTITY {entity_id}: SELF\\'{ge}' is not a supertype of {entity_id}"),
                 );
             }
@@ -838,6 +860,7 @@ impl<'a> Ctx<'a> {
                 "qualified_attrib_attr_not_found",
                 "error",
                 schema,
+                &ptr,
                 format!(
                     "ENTITY {entity_id}: '{group_entity}.{attr_id}': '{group_entity}' has no attribute '{attr_id}'"
                 ),
@@ -860,11 +883,11 @@ impl<'a> Ctx<'a> {
         }
         let entity_id = id_of(self.node(entity_ptr)).unwrap_or_default().to_string();
         let group_label = group_id.unwrap_or_default();
-        let _ = node_ptr;
         self.note(
             "qualified_attrib_group_not_found",
             "error",
             schema,
+            node_ptr,
             format!(
                 "ENTITY {entity_id}: group '{group_label}' in a qualified attribute does not resolve to an entity"
             ),
@@ -896,6 +919,7 @@ impl<'a> Ctx<'a> {
                     note_id,
                     "error",
                     schema,
+                    type_ptr,
                     format!("TYPE {type_id}: BASED_ON '{id}' not found"),
                 );
             }
@@ -911,18 +935,18 @@ impl<'a> Ctx<'a> {
             return;
         }
         let type_id = id_of(tnode).unwrap_or_default().to_string();
-        for (j, item) in arr(ut, "items").iter().enumerate() {
+        for item in arr(ut, "items").iter() {
             let Some(id) = id_of(item) else {
                 continue;
             };
             if self.select_item_resolves(schema, id) {
                 continue;
             }
-            let _ = j;
             self.note(
                 "check_select_named_type",
                 "error",
                 schema,
+                type_ptr,
                 format!(
                     "In the SELECT TYPE {type_id}, '{id}' does not name an existing TYPE or ENTITY"
                 ),
@@ -991,6 +1015,7 @@ impl<'a> Ctx<'a> {
                     "check_supertype_ref",
                     "error",
                     schema,
+                    &sc_ptr,
                     format!("SUBTYPE_CONSTRAINT {sc_id}: supertype '{id}' is not an entity"),
                 );
             }
@@ -1002,7 +1027,7 @@ impl<'a> Ctx<'a> {
     fn check_aggregate_bounds(&mut self, schema: usize, entity_ptr: &str) {
         let entity = self.node(entity_ptr);
         let entity_id = id_of(entity).unwrap_or_default().to_string();
-        for attr in arr(entity, "attributes").iter() {
+        for (j, attr) in arr(entity, "attributes").iter().enumerate() {
             let Some(attr_type) = obj(attr, "type") else {
                 continue;
             };
@@ -1023,10 +1048,12 @@ impl<'a> Ctx<'a> {
                 continue;
             }
             let attr_id = id_of(attr).unwrap_or_default();
+            let attr_ptr = format!("{entity_ptr}/attributes/{j}");
             self.note(
                 "check_agg_type",
                 "error",
                 schema,
+                &attr_ptr,
                 format!(
                     "ENTITY {entity_id}: aggregate '{attr_id}' bounds [{lower}:{upper}] are inverted"
                 ),
@@ -1042,17 +1069,19 @@ impl<'a> Ctx<'a> {
             .collect();
         let entity = self.node(entity_ptr);
         let entity_id = id_of(entity).unwrap_or_default().to_string();
-        for attr in arr(entity, "attributes").iter() {
+        for (j, attr) in arr(entity, "attributes").iter().enumerate() {
             let Some(id) = id_of(attr) else {
                 continue;
             };
             if !funs.contains(&safe_downcase(id)) {
                 continue;
             }
+            let attr_ptr = format!("{entity_ptr}/attributes/{j}");
             self.note(
                 "check_attrib_name_fun",
                 "warning",
                 schema,
+                &attr_ptr,
                 format!("ENTITY {entity_id}: attribute '{id}' shadows a function of the same name"),
             );
         }
@@ -1071,7 +1100,7 @@ impl<'a> Ctx<'a> {
             if !is(tag, "References::AttributeReference") {
                 continue;
             }
-            let _attr_ptr = format!("{entity_ptr}/attributes/{j}");
+            let attr_ptr = format!("{entity_ptr}/attributes/{j}");
             let attr_id = obj(tag, "attribute").and_then(id_of).map(str::to_string);
             let sup_id = obj(tag, "ref")
                 .and_then(|r| obj(r, "entity"))
@@ -1082,6 +1111,7 @@ impl<'a> Ctx<'a> {
                     "check_attribute_redeclaration",
                     "error",
                     schema,
+                    &attr_ptr,
                     format!(
                         "ENTITY {entity_id}: redeclaration of '{}' names no supertype",
                         id_of(attr).unwrap_or_default()
@@ -1101,6 +1131,7 @@ impl<'a> Ctx<'a> {
                         "check_attribute_redeclaration",
                         "error",
                         schema,
+                        &attr_ptr,
                         format!(
                             "ENTITY {entity_id}: redeclaration '{}' names '{sup_id}', which is not a supertype",
                             id_of(attr).unwrap_or_default()
@@ -1124,6 +1155,7 @@ impl<'a> Ctx<'a> {
                 "check_attribute_redeclaration",
                 "error",
                 schema,
+                &attr_ptr,
                 format!(
                     "ENTITY {entity_id}: redeclaration '{}': supertype '{sup_id}' has no attribute '{}'",
                     id_of(attr).unwrap_or_default(),
@@ -1154,6 +1186,7 @@ impl<'a> Ctx<'a> {
                     "check_string_reference",
                     "warning",
                     schema,
+                    &literal_ptr,
                     format!("string '{value}' does not match the reference format"),
                 );
             }
@@ -1173,6 +1206,7 @@ impl<'a> Ctx<'a> {
                     "check_string_no_schema",
                     "warning",
                     schema,
+                    &literal_ptr,
                     format!(
                         "string '{value}' references schema '{}' which is not declared in the repository",
                         parts[0]
@@ -1191,14 +1225,14 @@ impl<'a> Ctx<'a> {
                     "check_string_no_entity",
                     "warning",
                     schema,
+                    &literal_ptr,
                     format!(
                         "string '{value}' references '{folded_item}' which is not declared in schema '{target_id}'"
                     ),
                 );
             } else {
-                self.check_string_attribute_reference(schema, &value, target, &parts);
+                self.check_string_attribute_reference(schema, &literal_ptr, &value, target, &parts);
             }
-            let _ = literal_ptr;
         }
     }
 
@@ -1208,6 +1242,7 @@ impl<'a> Ctx<'a> {
     fn check_string_attribute_reference(
         &mut self,
         schema: usize,
+        literal_ptr: &str,
         value: &str,
         target: usize,
         parts: &[&str],
@@ -1221,6 +1256,7 @@ impl<'a> Ctx<'a> {
                     "check_string_no_entity",
                     "warning",
                     schema,
+                    literal_ptr,
                     format!(
                         "string '{value}' references '{folded_entity}' which is not declared in schema '{target_id}'"
                     ),
@@ -1241,6 +1277,7 @@ impl<'a> Ctx<'a> {
                 "check_string_no_attribute",
                 "warning",
                 schema,
+                literal_ptr,
                 format!(
                     "string '{value}' references attribute '{attr_id}' which is not declared on entity '{entity_display}'"
                 ),
@@ -1291,6 +1328,7 @@ impl<'a> Ctx<'a> {
                 "check_unresolved_ref",
                 "error",
                 schema,
+                &ptr,
                 format!("unresolved reference '{id}'"),
             );
         }
@@ -1396,6 +1434,7 @@ impl<'a> Ctx<'a> {
             "check_expr_operand_domain",
             "error",
             schema,
+            ptr,
             format!(
                 "operator '{}': {domain} ({left} vs {right})",
                 binary_operator_spelling(&operator)
@@ -1425,7 +1464,7 @@ impl<'a> Ctx<'a> {
             ))
         };
         if let Some(violation) = violation {
-            self.note("check_expr_operand_domain", "error", schema, violation);
+            self.note("check_expr_operand_domain", "error", schema, ptr, violation);
         }
     }
 
@@ -1446,6 +1485,7 @@ impl<'a> Ctx<'a> {
             "check_expr_operand_domain",
             "error",
             schema,
+            ptr,
             format!(
                 "interval bounds must be mutually comparable (12.2.4) ({} vs {} vs {})",
                 types[0], types[1], types[2]
@@ -1465,6 +1505,7 @@ impl<'a> Ctx<'a> {
                 "check_expr_operand_domain",
                 "error",
                 schema,
+                ptr,
                 format!(
                     "indexing requires an aggregate, string or binary operand (12.6.1, 12.3.1, 12.5.1) ({base})"
                 ),
@@ -1483,6 +1524,7 @@ impl<'a> Ctx<'a> {
                 "check_expr_operand_domain",
                 "error",
                 schema,
+                &position_ptr,
                 format!("index position shall be numeric (12.6.1) ({position_type})"),
             );
         }
@@ -1556,6 +1598,7 @@ impl<'a> Ctx<'a> {
                     "check_expr_initializer_type",
                     "error",
                     schema,
+                    &decl_ptr,
                     format!(
                         "initializer {expressed} is not compatible with the declared {declared} (12.11)"
                     ),
@@ -1783,6 +1826,7 @@ impl<'a> Ctx<'a> {
             "check_expr_assignment_type",
             "error",
             schema,
+            ptr,
             format!(
                 "assignment of {expressed} to a {declared} variable is not compatible (13.2.1, 12.11)"
             ),
@@ -1800,11 +1844,11 @@ impl<'a> Ctx<'a> {
         if undecidable_1(t) || is_logical(t) {
             return;
         }
-        let _ = node_ptr;
         self.note(
             "check_expr_operand_domain",
             "error",
             schema,
+            node_ptr,
             format!("{label} shall be a logical expression"),
         );
     }
@@ -1835,6 +1879,7 @@ impl<'a> Ctx<'a> {
                 "check_expr_operand_domain",
                 "error",
                 schema,
+                &bound_ptr,
                 format!("repeat increment control bounds shall be numeric (13.6.1) ({t})"),
             );
         }
@@ -1850,6 +1895,7 @@ impl<'a> Ctx<'a> {
                     "check_expr_return",
                     "error",
                     schema,
+                    ptr,
                     "a procedure return shall not specify an expression (13.7)".to_string(),
                 );
             }
@@ -1879,6 +1925,7 @@ impl<'a> Ctx<'a> {
             "check_expr_return",
             "error",
             schema,
+            ptr,
             format!(
                 "return expression {expressed} is not compatible with the declared return {declared} (13.7, 12.11)"
             ),
@@ -1932,6 +1979,7 @@ impl<'a> Ctx<'a> {
                     "check_expr_where_boolean",
                     "error",
                     schema,
+                    &rule_ptr,
                     format!("WHERE '{rule_id}' shall be a logical expression (9.4)"),
                 );
             }
@@ -1942,16 +1990,18 @@ impl<'a> Ctx<'a> {
     fn check_unique_labels(&mut self, schema: usize, entity_ptr: &str) {
         let mut seen: HashSet<String> = HashSet::new();
         let entity = self.node(entity_ptr);
-        for rule in arr(entity, "unique_rules").iter() {
+        for (j, rule) in arr(entity, "unique_rules").iter().enumerate() {
             let Some(id) = id_of(rule) else {
                 continue;
             };
             let key = safe_downcase(id);
             if seen.contains(&key) {
+                let rule_ptr = format!("{entity_ptr}/unique_rules/{j}");
                 self.note(
                     "check_expr_unique_duplicate",
                     "error",
                     schema,
+                    &rule_ptr,
                     format!("duplicate UNIQUE label '{id}' (9.4)"),
                 );
             }
@@ -1983,20 +2033,21 @@ impl<'a> Ctx<'a> {
         }
         if is_1994 {
             for (ptr, message) in &modern {
-                let _ = ptr;
                 self.note(
                     "check_dialect_2004_only",
                     "error",
                     schema,
+                    ptr,
                     format!("dialect 10303-11:1994: {message}"),
                 );
             }
         } else {
-            for (_ptr, entity_id) in &deprecated {
+            for (ptr, entity_id) in &deprecated {
                 self.note(
                     "check_dialect_deprecated",
                     "warning",
                     schema,
+                    ptr,
                     format!(
                         "dialect 10303-11:2004: {entity_id}: inline subtype constraint syntax is deprecated; use SUBTYPE_CONSTRAINT (Annex K)"
                     ),
@@ -2004,12 +2055,15 @@ impl<'a> Ctx<'a> {
             }
         }
         if !modern.is_empty() && !deprecated.is_empty() {
-            let first = deprecated.first().map(|(p, _)| p.clone());
-            let _ = first;
+            let first = deprecated
+                .first()
+                .map(|(p, _)| p.clone())
+                .unwrap_or_default();
             self.note(
                 "check_dialect_mixed",
                 "warning",
                 schema,
+                &first,
                 "dialect: schema mixes 2004-only declarations with edition-1 inline subtype constraint syntax".to_string(),
             );
         }
@@ -2024,13 +2078,13 @@ impl<'a> Ctx<'a> {
             let Some(underlying) = obj(type_, "underlying_type") else {
                 continue;
             };
-            let ut_ptr = format!("{base}/types/{j}/underlying_type");
+            let type_ptr = format!("{base}/types/{j}");
             if fld(underlying, "extensible")
                 .map(|v| v == &Value::Bool(true))
                 .unwrap_or(false)
             {
                 constructs.push((
-                    ut_ptr.clone(),
+                    type_ptr.clone(),
                     format!("{type_id}: EXTENSIBLE is not part of ISO 10303-11:1994 (2004 edition, 8.4.1/8.4.2)"),
                 ));
             }
@@ -2039,7 +2093,7 @@ impl<'a> Ctx<'a> {
                 .unwrap_or(false)
             {
                 constructs.push((
-                    ut_ptr.clone(),
+                    type_ptr.clone(),
                     format!("{type_id}: BASED_ON is not part of ISO 10303-11:1994 (2004 edition, 8.4.1/8.4.2)"),
                 ));
             }
@@ -2048,7 +2102,7 @@ impl<'a> Ctx<'a> {
                 .unwrap_or(false)
             {
                 constructs.push((
-                    ut_ptr,
+                    type_ptr,
                     format!("{type_id}: GENERIC_ENTITY is not part of ISO 10303-11:1994 (2004 edition, 8.4.2)"),
                 ));
             }

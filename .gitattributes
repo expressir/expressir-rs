@@ -6,6 +6,12 @@
 assets/p21/*.artifact.json -text
 assets/p21/fixtures/* -text
 
+# The grammar assets are embedded with include_str! and hashed for
+# grammar_digest (the receipt's grammar identity and the compiled-set
+# header): a CRLF checkout on Windows would change the digest, so the
+# files must stay LF on every platform.
+assets/*.parg -text
+
 # SHACL / JSON-LD golden outputs: the tests compare the Rust emitters
 # byte-for-byte against Ruby-generated text (LF), so checkout
 # line-ending conversion must never touch them (the windows runners
@@ -15,3 +21,6 @@ tests/fixtures/shacl/* -text
 # EXPRESS-G golden outputs: byte-exact Ruby-generated text (LF) that
 # the parity tests compare against; keep LF on every platform.
 tests/fixtures/expressg/* -text
+# SARIF and receipt golden outputs are Ruby-generated LF bytes (expressir#1102).
+tests/fixtures/sarif/* -text
+tests/fixtures/receipt/* -text

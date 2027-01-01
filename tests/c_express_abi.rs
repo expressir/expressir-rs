@@ -1871,3 +1871,188 @@ fn c_abi_expressg_surfaces() {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+#[test]
+fn c_abi_sarif_and_receipt_surfaces() {
+    use serde_json::json;
+    // SARIF 2.1.0 over the core checker: NULL findings run the checker
+    // over the wire, with sources supplying the regions.
+    const SOURCE: &str = "SCHEMA demo;\n  USE FROM missing_schema;\n  ENTITY e;\n    x : STRING;\n  END_ENTITY;\nEND_SCHEMA;\n";
+    let wire = take(abi::expr_parse_schema(feed(SOURCE).as_ptr()));
+    let options = json!({
+        "tool_version": "9.9.9",
+        "sources": { "source.exp": SOURCE },
+    });
+    let sarif = take(abi::expr_check_sarif(
+        feed(&wire).as_ptr(),
+        std::ptr::null(),
+        feed(&options.to_string()).as_ptr(),
+        std::ptr::null(),
+    ));
+    assert!(sarif.contains("\"version\": \"2.1.0\""), "{sarif}");
+    assert!(sarif.contains("\"version\": \"9.9.9\""), "{sarif}");
+    assert!(
+        sarif.contains("\"ruleId\": \"check_unresolved_ref\""),
+        "{sarif}"
+    );
+    assert!(sarif.contains("\"startLine\": 1"), "{sarif}");
+    // The findings JSON from expr_check renders the same document
+    // (schema-fallback regions: no node objects in the finding shape).
+    let findings = take(abi::expr_check(feed(&wire).as_ptr(), std::ptr::null()));
+    let via_findings = take(abi::expr_check_sarif(
+        feed(&wire).as_ptr(),
+        feed(&findings).as_ptr(),
+        feed(&options.to_string()).as_ptr(),
+        std::ptr::null(),
+    ));
+    assert_eq!(sarif, via_findings);
+    // node_regions attaches the offending nodes (the ruby walk lane).
+    let node_options = json!({
+        "tool_version": "9.9.9",
+        "sources": { "source.exp": SOURCE },
+        "node_regions": true,
+        "pretty": false,
+    });
+    let noded = take(abi::expr_check_sarif(
+        feed(&wire).as_ptr(),
+        std::ptr::null(),
+        feed(&node_options.to_string()).as_ptr(),
+        std::ptr::null(),
+    ));
+    assert!(!noded.contains('\n'), "{noded}");
+    assert!(noded.contains("\"startLine\":2"), "{noded}");
+    let err = expect_error(
+        abi::expr_check_sarif(
+            feed(&wire).as_ptr(),
+            std::ptr::null(),
+            feed("[]").as_ptr(),
+            std::ptr::null(),
+        ),
+        "sarif bad options",
+    );
+    assert!(err.contains("options must be a JSON object"), "{err}");
+    expect_error(
+        abi::expr_check_sarif(
+            std::ptr::null(),
+            std::ptr::null(),
+            std::ptr::null(),
+            std::ptr::null(),
+        ),
+        "sarif NULL wire",
+    );
+
+    // Receipt canonical JSON and digest.
+    let canonical = take(abi::expr_receipt_canonical(
+        feed(r#"{"b":1,"a":[2,{"z":0,"y":1}]}"#).as_ptr(),
+    ));
+    assert_eq!(canonical, r#"{"a":[2,{"y":1,"z":0}],"b":1}"#);
+    let digest = take(abi::expr_receipt_digest(feed(r#"{"b":1,"a":2}"#).as_ptr()));
+    assert_eq!(
+        digest,
+        expressir::compiled_set::sha256_hex(br#"{"a":2,"b":1}"#)
+    );
+    assert_eq!(digest.len(), 64);
+    let err = expect_error(
+        abi::expr_receipt_canonical(feed("{bad").as_ptr()),
+        "canonical bad json",
+    );
+    assert!(err.contains("json"), "{err}");
+    expect_error(
+        abi::expr_receipt_canonical(std::ptr::null()),
+        "canonical NULL",
+    );
+    expect_error(abi::expr_receipt_digest(std::ptr::null()), "digest NULL");
+
+    // Build a receipt over a source and verify it.
+    let build_input = json!({
+        "files": [{"path": "demo.exp", "source": SOURCE}],
+        "tool_version": "9.9.9",
+    });
+    let receipt = take(abi::expr_receipt_build(
+        feed(&build_input.to_string()).as_ptr(),
+    ));
+    let receipt_value: serde_json::Value = serde_json::from_str(&receipt).expect("receipt json");
+    assert_eq!(receipt_value["receipt_version"], 1);
+    assert_eq!(receipt_value["tool"]["version"], "9.9.9");
+    assert_eq!(receipt_value["files"][0]["path"], "demo.exp");
+    assert_eq!(receipt_value["summary"]["ok"], false);
+    let first_finding = &receipt_value["findings"][0];
+    assert_eq!(first_finding["id"], "check_unresolved_ref");
+    assert_eq!(first_finding["clause"], "10.2, 12.7.1");
+    assert_eq!(first_finding["line"], 2);
+    assert_eq!(first_finding["column"], 3);
+    assert_eq!(first_finding["path"], "demo.exp");
+    assert_eq!(
+        receipt_value["receipt_digest"].as_str().unwrap(),
+        expressir::receipt::digest_for(&expressir::receipt::canonicalize(&{
+            let mut payload = receipt_value.clone();
+            payload.as_object_mut().unwrap().remove("receipt_digest");
+            payload
+        }))
+    );
+    let empty = expect_error(
+        abi::expr_receipt_build(feed(r#"{"files": []}"#).as_ptr()),
+        "receipt empty files",
+    );
+    assert!(empty.contains("at least one EXPRESS file"), "{empty}");
+    expect_error(abi::expr_receipt_build(std::ptr::null()), "receipt NULL");
+
+    // Signature bytes equal the unsigned canonical receipt; attach a
+    // signature and verify with the host verdict.
+    let bytes = take(abi::expr_receipt_signature_bytes(feed(&receipt).as_ptr()));
+    assert_eq!(bytes, receipt);
+    let signature =
+        "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==";
+    let signed = take(abi::expr_receipt_attach_signature(
+        feed(&receipt).as_ptr(),
+        feed("ed25519").as_ptr(),
+        feed(signature).as_ptr(),
+    ));
+    let signed_value: serde_json::Value = serde_json::from_str(&signed).unwrap();
+    assert_eq!(signed_value["signature"]["alg"], "ed25519");
+    assert_eq!(signed_value["signature"]["value"], signature);
+    let verify_options = json!({
+        "files": [{"path": "demo.exp", "source": SOURCE}],
+        "signature_valid": true,
+    });
+    let report = take(abi::expr_receipt_verify(
+        feed(&signed).as_ptr(),
+        feed(&verify_options.to_string()).as_ptr(),
+    ));
+    let report_value: serde_json::Value = serde_json::from_str(&report).unwrap();
+    assert_eq!(report_value["verified"], true, "{report}");
+    assert_eq!(report_value["checks"]["signature"], "verified");
+    assert_eq!(report_value["checks"]["receipt_digest"], "ok");
+    assert_eq!(report_value["checks"]["findings"], "match");
+    assert_eq!(report_value["checks"]["summary"], "match");
+    // A missing current file is reported as missing.
+    let missing = take(abi::expr_receipt_verify(
+        feed(&receipt).as_ptr(),
+        std::ptr::null(),
+    ));
+    let missing_value: serde_json::Value = serde_json::from_str(&missing).unwrap();
+    assert_eq!(missing_value["verified"], false);
+    assert_eq!(missing_value["checks"]["files"][0]["status"], "missing");
+    assert_eq!(missing_value["checks"]["findings"], "skipped");
+    let err = expect_error(
+        abi::expr_receipt_verify(feed("{bad").as_ptr(), std::ptr::null()),
+        "verify malformed receipt",
+    );
+    assert!(err.contains("invalid receipt JSON"), "{err}");
+    expect_error(
+        abi::expr_receipt_verify(std::ptr::null(), std::ptr::null()),
+        "verify NULL",
+    );
+    expect_error(
+        abi::expr_receipt_signature_bytes(feed("{bad").as_ptr()),
+        "signature bytes bad json",
+    );
+    expect_error(
+        abi::expr_receipt_attach_signature(
+            std::ptr::null(),
+            feed("ed25519").as_ptr(),
+            feed(signature).as_ptr(),
+        ),
+        "attach NULL",
+    );
+}

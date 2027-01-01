@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Other
 
+- Release v2.5.37 by @[object]
+- Incremental wire splice across edits (rs#1212) ([#318](https://github.com/expressir/expressir-rs/pull/318)) by @[object]
+
+### Other
+
 - Incremental wire splice across edits (rs#1212) ([#318](https://github.com/expressir/expressir-rs/pull/318)) by @[object]
 
 ### Added

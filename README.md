@@ -41,6 +41,33 @@ byte-for-byte (`tests/interop_shacl.rs` golden gate and the
 `tests/interop_parity.rs` corpus gate) and are exposed on the C ABI
 (`expr_shacl`, `expr_jsonld`), the PyO3 module (`shacl`, `jsonld`), the
 wasm surface (`shacl`, `jsonld`) and the CLI (`shacl`, `jsonld`).
+(`expr_shacl`, `expr_jsonld`), the PyO3 module (`shacl`, `jsonld`), the
+wasm surface (`shacl`, `jsonld`) and the CLI (`shacl`, `jsonld`).
+
+EXPRESS-G (ISO 10303-11:2004 Annex D) emission in DIM 0.2 lives in
+`src/interop/expressg/`: the entity-level diagram (`entity_json`), the
+schema-level diagram over the CLI entry set (`schema_json`), the
+`__expressg` page plan and page documents (`pages_json`), the DIM 0.2
+structural validator (`dim::errors`) and a renderer bridge
+(`render_svg`) for the external etassia engine. The Rust emitters match
+the Ruby `Expressir::Interop::Expressg` output byte-for-byte
+(`tests/interop_expressg.rs` golden gate and the `tests/interop_parity.rs`
+corpus gate) and are exposed on the C ABI (`expr_expressg_entity`,
+`expr_expressg_schema`, `expr_expressg_pages`, `expr_expressg_render`,
+`expr_expressg_render_error_kind`), the PyO3 module (`expressg_entity`,
+`expressg_schema`, `expressg_pages`, `expressg_render`), the wasm
+surface (`expressg_entity`, `expressg_schema`, `expressg_pages` — DIM
+documents only; wasm has no process execution for the renderer) and
+the CLI (`expressg`, `expressg-render`). The renderer bridge discovers
+an external etassia executable through `EXPRESSIR_ETASSIA_BIN` then
+`etassia` on `PATH`, invokes `etassia render FILE --output OUT`, and
+classifies failures into the Ruby renderer's typed errors
+(`invalid_document`, `unavailable`, `unsupported`, `render`); the Ruby
+tier's in-process gem discovery (`etassia` / `etassia-native`,
+`EXPRESSIR_ETASSIA_LIB`) stays Ruby-only. The `Survey` /
+`RemarkPlan#write` filesystem orchestration and the existing Ruby/CLI/MCP
+`export-expressg` surfaces are unchanged. See
+[docs/distribution.md](docs/distribution.md#express-g-dim-02-and-the-etassia-renderer).
 
 The 2027 vertical profiles (`dpp-espr`, `ap242`, `ifc`) are intentionally
 orchestration: the manifests (`profiles/*.yaml`) and the

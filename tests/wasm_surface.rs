@@ -623,3 +623,66 @@ fn shacl_and_jsonld_surfaces() {
     assert!(wasm::shacl_json("{not json".to_string(), None, None, true).is_err());
     assert!(wasm::jsonld_json("{not json".to_string(), None, true).is_err());
 }
+
+fn expressg_fixture(name: &str) -> String {
+    let path = format!(
+        "{}/tests/fixtures/expressg/{name}",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    std::fs::read_to_string(&path)
+        .unwrap_or_else(|err| panic!("read {path}: {err}"))
+        .replace("\r\n", "\n")
+}
+
+#[test]
+fn expressg_surfaces() {
+    // The wasm surface exposes DIM emission only (no process execution
+    // for the etassia renderer): entity, schema and page documents.
+    let source = expressg_fixture("annex_j1.exp");
+    let wire = wasm::wire_schema_json(source.clone()).expect("wire parse");
+    let entity = wasm::expressg_entity_json(wire.clone(), None, None).expect("expressg entity");
+    assert_eq!(
+        format!("{entity}\n"),
+        expressg_fixture("annex_j1.entity.json")
+    );
+    let no_title = wasm::expressg_entity_json(
+        wire.clone(),
+        None,
+        Some(r#"{"title": false, "description": false}"#.to_string()),
+    )
+    .expect("expressg no title");
+    let no_title_doc: serde_json::Value = serde_json::from_str(&no_title).expect("json");
+    assert!(no_title_doc.get("title").is_none(), "{no_title}");
+    let pages =
+        wasm::expressg_pages_json(wire.clone(), None, Some(r#"{"max_nodes": 2}"#.to_string()))
+            .expect("expressg pages");
+    assert_eq!(
+        format!("{pages}\n"),
+        expressg_fixture("annex_j1.pages_max2.json")
+    );
+    let err = wasm::expressg_entity_json(wire.clone(), Some("nope".to_string()), None).unwrap_err();
+    assert!(err.contains("no schema 'nope'"), "{err}");
+    let err = wasm::expressg_pages_json(wire, None, Some(r#"{"plan": "magic"}"#.to_string()))
+        .unwrap_err();
+    assert!(err.contains("options json: plan"), "{err}");
+
+    let example_source = expressg_fixture("j_example1.exp");
+    let example_wire = wasm::wire_schema_json(example_source).expect("wire parse");
+    let schema_doc = wasm::expressg_schema_json(example_wire, None, None).expect("expressg schema");
+    assert_eq!(
+        format!("{schema_doc}\n"),
+        expressg_fixture("j_example1.schema.json")
+    );
+
+    // Explicit page plans read the attached `__expressg` remark items.
+    let set_theory_source = expressg_fixture("set_theory_schema.exp");
+    let set_theory_wire = wasm::wire_schema_json(set_theory_source.clone()).expect("wire");
+    let attached =
+        wasm::attach_remarks_json(set_theory_wire, set_theory_source, false).expect("attach");
+    let remark_pages =
+        wasm::expressg_pages_json(attached, None, None).expect("expressg remark pages");
+    assert_eq!(
+        format!("{remark_pages}\n"),
+        expressg_fixture("set_theory.pages.json")
+    );
+}

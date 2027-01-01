@@ -17,6 +17,8 @@
 //! - `json-schema <f>`   — the JSON Schema 2020-12 document
 //! - `shacl <file> [fmt]` — the SHACL 1.0 shapes graph (turtle/jsonld/context)
 //! - `jsonld <file>`     — the JSON-LD `@context` document
+//! - `expressg <f> [scope] [schema]` — the EXPRESS-G DIM 0.2 document(s)
+//! - `expressg-render <dim.json>`    — render a DIM 0.2 document via etassia
 //! - `version`           — the engine version
 
 use std::io::Read;
@@ -39,6 +41,22 @@ fn wire_of(path: &str) -> Result<serde_json::Value, String> {
         expressir::ParsedTree::parse(&source).map_err(|e| format!("parse failed at {e:?}"))?;
     tree.to_model_json(key)
         .map_err(|e| format!("wire failed: {e:?}"))
+}
+
+/// Parses an EXPRESS source into the model wire with the remarks
+/// attached (the product pipeline the EXPRESS-G `__expressg` page plan
+/// reads).
+fn attached_wire_of(path: &str) -> Result<serde_json::Value, String> {
+    let source = read_input(path)?;
+    let key = if path == "-" { "stdin.exp" } else { path };
+    let tree =
+        expressir::ParsedTree::parse(&source).map_err(|e| format!("parse failed at {e:?}"))?;
+    let mut wire = tree
+        .to_model_json(key)
+        .map_err(|e| format!("wire failed: {e:?}"))?;
+    expressir::attach::attach_tagged_remarks(&mut wire, &source, false);
+    expressir::attach::attach_untagged_remarks(&mut wire, &source, false);
+    Ok(wire)
 }
 
 fn run(args: &[String]) -> Result<String, String> {
@@ -140,6 +158,26 @@ fn run(args: &[String]) -> Result<String, String> {
             let wire = wire_of(input_path(rest, 0)?)?;
             expressir::interop::jsonld_context_json(&wire.to_string(), "", true)
         }
+        "expressg" => {
+            let path = input_path(rest, 0)?;
+            let scope = rest.get(1).map(String::as_str).unwrap_or("entity");
+            let schema = rest.get(2).map(String::as_str).unwrap_or("");
+            let wire = attached_wire_of(path)?;
+            let wire_text = wire.to_string();
+            match scope {
+                "entity" => expressir::interop::expressg::entity_json(&wire_text, schema, None),
+                "schema" => expressir::interop::expressg::schema_json(&wire_text, schema, None),
+                "pages" => expressir::interop::expressg::pages_json(&wire_text, schema, None),
+                other => Err(format!(
+                    "unknown expressg scope '{other}' (expected: entity, schema, pages)"
+                )),
+            }
+        }
+        "expressg-render" => {
+            let document = read_input(input_path(rest, 0)?)?;
+            expressir::interop::expressg::render_svg(&document, None)
+                .map_err(|err| format!("expressg render [{}]: {}", err.kind.as_str(), err.message))
+        }
         other => Err(format!("unknown command '{other}' — run `expressir help`")),
     }
 }
@@ -174,6 +212,8 @@ COMMANDS:
     json-schema <input>      the JSON Schema 2020-12 document
     shacl <input> [format]   the SHACL 1.0 shapes graph (turtle/jsonld/context)
     jsonld <input>           the JSON-LD @context document
+    expressg <input> [scope] [schema]  the EXPRESS-G DIM 0.2 document(s) (scope: entity|schema|pages)
+    expressg-render <dim>    render a DIM 0.2 JSON document to SVG via etassia
     version                  the engine version
     help                     this message
 "#

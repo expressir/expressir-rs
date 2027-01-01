@@ -217,6 +217,57 @@ char *expr_jsonld(const char *schema_json,
                   const char *base_iri,
                   int32_t pretty);
 
+// Renders a schema wire as an EXPRESS-G Annex D entity-level DIM 0.2
+// document — the ruby `Expressir::Interop::Expressg.entity_json`.
+// `schema` NULL or empty selects the first schema of an ExpFile wire
+// (or the lone schema node); `options_json` is NULL, empty, or a JSON
+// object carrying `title` / `description` (a string, `false` to omit
+// the field, or null for the default).
+char *expr_expressg_entity(const char *wire_json,
+                           const char *schema,
+                           const char *options_json);
+
+// Renders a schema wire as an EXPRESS-G Annex D schema-level DIM 0.2
+// document — the ruby `Expressir::Interop::Expressg.schema_json` over
+// the CLI entry set (the selected schema, or every schema of the wire,
+// followed by the `USE`/`REFERENCE` interface targets not loaded in
+// the wire). `schema` NULL or empty selects every schema; `options_json`
+// may carry `title` / `description` (string, `false` to omit, or null
+// for the default) and `graph_id`.
+char *expr_expressg_schema(const char *wire_json,
+                           const char *schema,
+                           const char *options_json);
+
+// Renders a schema wire as the EXPRESS-G page DIM 0.2 documents (a JSON
+// array) — the ruby `Expressir::Interop::Expressg.pages_json`.
+// `schema` NULL or empty selects the first schema of the wire;
+// `options_json` may carry `max_nodes` (default 20),
+// `include_schema_level` (default false) and `plan` (`"auto"`,
+// `"remarks"`, or null for the ruby default: the `__expressg` remark
+// blocks when present, else automatic pagination). Explicit plans read
+// `remark_items`, so pass a wire with attached remarks.
+char *expr_expressg_pages(const char *wire_json,
+                          const char *schema,
+                          const char *options_json);
+
+// Renders a DIM 0.2 document (JSON text) to SVG through an external
+// etassia executable — the ruby
+// `Expressir::Interop::Expressg::Renderer#render` bridge. The engine is
+// discovered through `EXPRESSIR_ETASSIA_BIN` (an executable, invoked as
+// `etassia render FILE --output OUT`), then `etassia` on PATH; the
+// ruby-tier in-process gem discovery does not apply. `options_json` may
+// carry `env` (an object of environment lookups/overrides, the ruby
+// `Renderer.new(env:)` hash). On failure returns NULL, sets
+// `expr_last_error` to the message and
+// `expr_expressg_render_error_kind` to the typed kind.
+char *expr_expressg_render(const char *document_json, const char *options_json);
+
+// The typed kind of the last `expr_expressg_render` failure on this
+// thread: `"invalid_document"`, `"unavailable"`, `"unsupported"` or
+// `"render"`, or `""` after a success or when the last render call did
+// not fail.
+const char *expr_expressg_render_error_kind(void);
+
 // Renders the interface dependency GraphViz DOT text over a
 // repository wire — the ruby `Express::InterfaceDot#write`.
 // `root_schema` is the root schema's index in `schemas` (negative

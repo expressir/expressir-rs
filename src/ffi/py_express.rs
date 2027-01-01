@@ -469,6 +469,120 @@ fn jsonld(
     })
 }
 
+/// Renders a schema wire as an EXPRESS-G Annex D entity-level DIM 0.2
+/// document; `schema` None or empty selects the first schema of an
+/// ExpFile wire (or the lone schema node); `options` is a JSON object
+/// or string carrying `title` / `description` (string, false to omit,
+/// or null for the default).
+#[pyfunction(signature = (wire_json, schema = None, options = None))]
+fn expressg_entity(
+    py: Python<'_>,
+    wire_json: &str,
+    schema: Option<&str>,
+    options: Option<&str>,
+) -> PyResult<String> {
+    let wire_json = cstr(wire_json)?;
+    let schema = schema.map(cstr).transpose()?;
+    let options = options.map(cstr).transpose()?;
+    py.detach(|| {
+        Out(abi::expr_expressg_entity(
+            wire_json.as_ptr(),
+            schema
+                .as_ref()
+                .map_or(std::ptr::null(), |value| value.as_ptr()),
+            options
+                .as_ref()
+                .map_or(std::ptr::null(), |value| value.as_ptr()),
+        ))
+        .take()
+    })
+}
+
+/// Renders a schema wire as an EXPRESS-G Annex D schema-level DIM 0.2
+/// document over the CLI entry set; `schema` None or empty selects
+/// every schema of the wire; `options` may carry `title`, `description`
+/// and `graph_id`.
+#[pyfunction(signature = (wire_json, schema = None, options = None))]
+fn expressg_schema(
+    py: Python<'_>,
+    wire_json: &str,
+    schema: Option<&str>,
+    options: Option<&str>,
+) -> PyResult<String> {
+    let wire_json = cstr(wire_json)?;
+    let schema = schema.map(cstr).transpose()?;
+    let options = options.map(cstr).transpose()?;
+    py.detach(|| {
+        Out(abi::expr_expressg_schema(
+            wire_json.as_ptr(),
+            schema
+                .as_ref()
+                .map_or(std::ptr::null(), |value| value.as_ptr()),
+            options
+                .as_ref()
+                .map_or(std::ptr::null(), |value| value.as_ptr()),
+        ))
+        .take()
+    })
+}
+
+/// Renders a schema wire as the EXPRESS-G page DIM 0.2 documents (a
+/// JSON array); `schema` None or empty selects the first schema of the
+/// wire; `options` may carry `max_nodes`, `include_schema_level` and
+/// `plan` (`"auto"` / `"remarks"`).
+#[pyfunction(signature = (wire_json, schema = None, options = None))]
+fn expressg_pages(
+    py: Python<'_>,
+    wire_json: &str,
+    schema: Option<&str>,
+    options: Option<&str>,
+) -> PyResult<String> {
+    let wire_json = cstr(wire_json)?;
+    let schema = schema.map(cstr).transpose()?;
+    let options = options.map(cstr).transpose()?;
+    py.detach(|| {
+        Out(abi::expr_expressg_pages(
+            wire_json.as_ptr(),
+            schema
+                .as_ref()
+                .map_or(std::ptr::null(), |value| value.as_ptr()),
+            options
+                .as_ref()
+                .map_or(std::ptr::null(), |value| value.as_ptr()),
+        ))
+        .take()
+    })
+}
+
+/// Renders a DIM 0.2 document (JSON text) to SVG through an external
+/// etassia executable; `options` may carry `env`. On failure raises
+/// `RuntimeError` with the message; `expressg_render_error_kind` then
+/// reports the typed kind (`invalid_document`, `unavailable`,
+/// `unsupported`, `render`).
+#[pyfunction(signature = (document_json, options = None))]
+fn expressg_render(py: Python<'_>, document_json: &str, options: Option<&str>) -> PyResult<String> {
+    let document_json = cstr(document_json)?;
+    let options = options.map(cstr).transpose()?;
+    py.detach(|| {
+        Out(abi::expr_expressg_render(
+            document_json.as_ptr(),
+            options
+                .as_ref()
+                .map_or(std::ptr::null(), |value| value.as_ptr()),
+        ))
+        .take()
+    })
+}
+
+/// The typed kind of the last `expressg_render` failure on this thread.
+#[pyfunction]
+fn expressg_render_error_kind() -> String {
+    // SAFETY: `expr_expressg_render_error_kind` returns static memory.
+    unsafe { CStr::from_ptr(abi::expr_expressg_render_error_kind()) }
+        .to_string_lossy()
+        .into_owned()
+}
+
 /// Renders the interface dependency GraphViz DOT text over a
 /// repository wire; `options_json` None selects the ruby defaults.
 #[pyfunction(signature = (repository_json, root_schema, options_json = None))]
@@ -943,6 +1057,11 @@ fn expressir_native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(owl, m)?)?;
     m.add_function(wrap_pyfunction!(shacl, m)?)?;
     m.add_function(wrap_pyfunction!(jsonld, m)?)?;
+    m.add_function(wrap_pyfunction!(expressg_entity, m)?)?;
+    m.add_function(wrap_pyfunction!(expressg_schema, m)?)?;
+    m.add_function(wrap_pyfunction!(expressg_pages, m)?)?;
+    m.add_function(wrap_pyfunction!(expressg_render, m)?)?;
+    m.add_function(wrap_pyfunction!(expressg_render_error_kind, m)?)?;
     m.add_function(wrap_pyfunction!(interface_dot, m)?)?;
     m.add_function(wrap_pyfunction!(eval_expression, m)?)?;
     m.add_function(wrap_pyfunction!(eval_call, m)?)?;

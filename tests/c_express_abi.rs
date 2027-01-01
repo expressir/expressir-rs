@@ -1668,3 +1668,206 @@ fn c_abi_batch_compile() {
     abi::expr_batch_free(empty_batch);
     abi::expr_set_free(set_handle);
 }
+
+fn render_error_kind() -> String {
+    unsafe { CStr::from_ptr(abi::expr_expressg_render_error_kind()) }
+        .to_string_lossy()
+        .into_owned()
+}
+
+fn expressg_fixture(name: &str) -> String {
+    let path = format!(
+        "{}/tests/fixtures/expressg/{name}",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    std::fs::read_to_string(&path)
+        .unwrap_or_else(|err| panic!("read {path}: {err}"))
+        .replace("\r\n", "\n")
+}
+
+#[test]
+fn c_abi_expressg_surfaces() {
+    // Entity-level DIM document over the attached Annex J wire: the
+    // output is byte-identical to the Ruby golden.
+    let source = expressg_fixture("annex_j1.exp");
+    let wire = take(abi::expr_parse_schema(feed(&source).as_ptr()));
+    let attached = take(abi::expr_attach_remarks(
+        feed(&wire).as_ptr(),
+        feed(&source).as_ptr(),
+        0,
+    ));
+    let entity = take(abi::expr_expressg_entity(
+        feed(&attached).as_ptr(),
+        std::ptr::null(),
+        std::ptr::null(),
+    ));
+    assert_eq!(
+        entity,
+        expressir::interop::expressg::entity_json(&attached, "", None).unwrap()
+    );
+    assert_eq!(
+        format!("{entity}\n"),
+        expressg_fixture("annex_j1.entity.json")
+    );
+    assert!(entity.contains("\"dim\": \"0.2\""), "{entity}");
+    assert!(entity.contains("\"notation\": \"express-g\""), "{entity}");
+    assert!(entity.contains("\"id\": \"schema-example\""), "{entity}");
+
+    // Options: title false omits the field; a string overrides it.
+    let no_title = take(abi::expr_expressg_entity(
+        feed(&attached).as_ptr(),
+        std::ptr::null(),
+        feed(r#"{"title": false}"#).as_ptr(),
+    ));
+    let no_title_doc: serde_json::Value = serde_json::from_str(&no_title).expect("json");
+    assert!(no_title_doc.get("title").is_none(), "{no_title}");
+    let custom = take(abi::expr_expressg_entity(
+        feed(&attached).as_ptr(),
+        feed("example").as_ptr(),
+        feed(r#"{"title": "Custom"}"#).as_ptr(),
+    ));
+    let custom_doc: serde_json::Value = serde_json::from_str(&custom).expect("json");
+    assert_eq!(custom_doc["title"], "Custom");
+
+    // Schema-level DIM document over the j-example wires.
+    let example_source = expressg_fixture("j_example1.exp");
+    let example_wire = take(abi::expr_parse_schema(feed(&example_source).as_ptr()));
+    let schema_doc = take(abi::expr_expressg_schema(
+        feed(&example_wire).as_ptr(),
+        std::ptr::null(),
+        std::ptr::null(),
+    ));
+    assert_eq!(
+        schema_doc,
+        expressir::interop::expressg::schema_json(&example_wire, "", None).unwrap()
+    );
+    assert_eq!(
+        format!("{schema_doc}\n"),
+        expressg_fixture("j_example1.schema.json")
+    );
+    // A schema selector restricts the entry set.
+    let geom = take(abi::expr_expressg_schema(
+        feed(&example_wire).as_ptr(),
+        feed("geom").as_ptr(),
+        std::ptr::null(),
+    ));
+    assert_eq!(
+        geom,
+        expressg_fixture("j_example1.schema_geom.json").trim_end()
+    );
+
+    // Page documents: the automatic plan with max_nodes 2.
+    let pages = take(abi::expr_expressg_pages(
+        feed(&attached).as_ptr(),
+        std::ptr::null(),
+        feed(r#"{"max_nodes": 2}"#).as_ptr(),
+    ));
+    assert_eq!(
+        format!("{pages}\n"),
+        expressg_fixture("annex_j1.pages_max2.json")
+    );
+    let documents: serde_json::Value = serde_json::from_str(&pages).expect("pages array");
+    assert_eq!(documents.as_array().unwrap().len(), 3);
+
+    // Error contract: NULL inputs, unknown schema, bad options.
+    expect_error(
+        abi::expr_expressg_entity(std::ptr::null(), std::ptr::null(), std::ptr::null()),
+        "expressg entity NULL wire",
+    );
+    let err = expect_error(
+        abi::expr_expressg_entity(
+            feed(&attached).as_ptr(),
+            feed("nope").as_ptr(),
+            std::ptr::null(),
+        ),
+        "expressg unknown schema",
+    );
+    assert!(err.contains("no schema 'nope'"), "{err}");
+    let err = expect_error(
+        abi::expr_expressg_pages(
+            feed(&attached).as_ptr(),
+            std::ptr::null(),
+            feed(r#"{"plan": "magic"}"#).as_ptr(),
+        ),
+        "expressg bad plan",
+    );
+    assert!(err.contains("options json: plan"), "{err}");
+    let err = expect_error(
+        abi::expr_expressg_schema(
+            feed("{not json").as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+        ),
+        "expressg malformed wire",
+    );
+    assert!(err.starts_with("wire json:"), "{err}");
+
+    // Renderer bridge: typed error kinds through the thread-local slot.
+    assert_eq!(render_error_kind(), "");
+    let err = expect_error(
+        abi::expr_expressg_render(feed("{").as_ptr(), std::ptr::null()),
+        "render invalid JSON",
+    );
+    assert!(err.contains("not valid JSON"), "{err}");
+    assert_eq!(render_error_kind(), "invalid_document");
+    let legacy =
+        r#"{"dim":"0.1","notation":"express-g","graph":{"id":"g","children":[],"edges":[]}}"#;
+    let err = expect_error(
+        abi::expr_expressg_render(feed(legacy).as_ptr(), std::ptr::null()),
+        "render legacy DIM",
+    );
+    assert!(err.contains("renders DIM 0.2 documents only"), "{err}");
+    assert_eq!(render_error_kind(), "invalid_document");
+    let err = expect_error(
+        abi::expr_expressg_render(
+            feed(&entity).as_ptr(),
+            feed(r#"{"env":{"EXPRESSIR_ETASSIA_BIN":"/nonexistent/etassia"}}"#).as_ptr(),
+        ),
+        "render unavailable",
+    );
+    assert!(err.contains("/nonexistent/etassia"), "{err}");
+    assert_eq!(render_error_kind(), "unavailable");
+    let err = expect_error(
+        abi::expr_expressg_render(std::ptr::null(), std::ptr::null()),
+        "render NULL document",
+    );
+    assert!(err.contains("document_json is NULL"), "{err}");
+    assert_eq!(render_error_kind(), "invalid_document");
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let dir =
+            std::env::temp_dir().join(format!("expressir-ext-expressg-abi-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let script = dir.join("etassia");
+        std::fs::write(&script, "#!/bin/sh\nprintf '%s' '<svg>ok</svg>' > \"$4\"\n")
+            .expect("script");
+        let mut permissions = std::fs::metadata(&script).expect("metadata").permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&script, permissions).expect("chmod");
+        let options = format!(
+            r#"{{"env":{{"EXPRESSIR_ETASSIA_BIN":"{}"}}}}"#,
+            script.to_string_lossy()
+        );
+        let svg = take(abi::expr_expressg_render(
+            feed(&entity).as_ptr(),
+            feed(&options).as_ptr(),
+        ));
+        assert_eq!(svg, "<svg>ok</svg>");
+        assert_eq!(render_error_kind(), "", "success clears the kind");
+
+        std::fs::write(
+            &script,
+            "#!/bin/sh\nprintf '%s\\n' 'unknown field `title`' >&2\nexit 1\n",
+        )
+        .expect("script");
+        let err = expect_error(
+            abi::expr_expressg_render(feed(&entity).as_ptr(), feed(&options).as_ptr()),
+            "render unsupported",
+        );
+        assert!(err.contains("etassia cannot render DIM 0.2"), "{err}");
+        assert_eq!(render_error_kind(), "unsupported");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

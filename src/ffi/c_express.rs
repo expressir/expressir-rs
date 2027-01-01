@@ -32,6 +32,23 @@ use crate::{EditOutcome, IncrementalSession};
 
 thread_local! {
     static LAST_ERROR: RefCell<CString> = RefCell::new(CString::default());
+    static LAST_RENDER_ERROR_KIND: RefCell<Option<crate::interop::expressg::RenderErrorKind>> =
+        const { RefCell::new(None) };
+}
+
+fn set_render_error_kind(kind: Option<crate::interop::expressg::RenderErrorKind>) {
+    LAST_RENDER_ERROR_KIND.with(|slot| *slot.borrow_mut() = kind);
+}
+
+fn render_error_kind_ptr() -> *const c_char {
+    use crate::interop::expressg::RenderErrorKind;
+    LAST_RENDER_ERROR_KIND.with(|slot| match *slot.borrow() {
+        None => c"".as_ptr(),
+        Some(RenderErrorKind::InvalidDocument) => c"invalid_document".as_ptr(),
+        Some(RenderErrorKind::Unavailable) => c"unavailable".as_ptr(),
+        Some(RenderErrorKind::Unsupported) => c"unsupported".as_ptr(),
+        Some(RenderErrorKind::Render) => c"render".as_ptr(),
+    })
 }
 
 fn set_error(msg: &str) {
@@ -815,6 +832,136 @@ pub extern "C" fn expr_jsonld(
             std::ptr::null_mut()
         }
     }
+}
+
+/// Renders a schema wire as an EXPRESS-G Annex D entity-level DIM 0.2
+/// document — the ruby `Expressir::Interop::Expressg.entity_json`.
+/// `schema` NULL or empty selects the first schema of an ExpFile wire
+/// (or the lone schema node); `options_json` is NULL, empty, or a JSON
+/// object carrying `title` / `description` (a string, `false` to omit
+/// the field, or null for the default).
+#[no_mangle]
+pub extern "C" fn expr_expressg_entity(
+    wire_json: *const c_char,
+    schema: *const c_char,
+    options_json: *const c_char,
+) -> *mut c_char {
+    let Some(wire_json) = input(wire_json) else {
+        set_error("wire_json is NULL");
+        return std::ptr::null_mut();
+    };
+    let schema = input(schema).unwrap_or_default();
+    let options_json = input(options_json);
+    match crate::interop::expressg::entity_json(&wire_json, &schema, options_json.as_deref()) {
+        Ok(text) => out(text),
+        Err(err) => {
+            set_error(&err);
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// Renders a schema wire as an EXPRESS-G Annex D schema-level DIM 0.2
+/// document — the ruby `Expressir::Interop::Expressg.schema_json` over
+/// the CLI entry set (the selected schema, or every schema of the wire,
+/// followed by the `USE`/`REFERENCE` interface targets not loaded in
+/// the wire). `schema` NULL or empty selects every schema; `options_json`
+/// may carry `title` / `description` (string, `false` to omit, or null
+/// for the default) and `graph_id`.
+#[no_mangle]
+pub extern "C" fn expr_expressg_schema(
+    wire_json: *const c_char,
+    schema: *const c_char,
+    options_json: *const c_char,
+) -> *mut c_char {
+    let Some(wire_json) = input(wire_json) else {
+        set_error("wire_json is NULL");
+        return std::ptr::null_mut();
+    };
+    let schema = input(schema).unwrap_or_default();
+    let options_json = input(options_json);
+    match crate::interop::expressg::schema_json(&wire_json, &schema, options_json.as_deref()) {
+        Ok(text) => out(text),
+        Err(err) => {
+            set_error(&err);
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// Renders a schema wire as the EXPRESS-G page DIM 0.2 documents (a JSON
+/// array) — the ruby `Expressir::Interop::Expressg.pages_json`.
+/// `schema` NULL or empty selects the first schema of the wire;
+/// `options_json` may carry `max_nodes` (default 20),
+/// `include_schema_level` (default false) and `plan` (`"auto"`,
+/// `"remarks"`, or null for the ruby default: the `__expressg` remark
+/// blocks when present, else automatic pagination). Explicit plans read
+/// `remark_items`, so pass a wire with attached remarks.
+#[no_mangle]
+pub extern "C" fn expr_expressg_pages(
+    wire_json: *const c_char,
+    schema: *const c_char,
+    options_json: *const c_char,
+) -> *mut c_char {
+    let Some(wire_json) = input(wire_json) else {
+        set_error("wire_json is NULL");
+        return std::ptr::null_mut();
+    };
+    let schema = input(schema).unwrap_or_default();
+    let options_json = input(options_json);
+    match crate::interop::expressg::pages_json(&wire_json, &schema, options_json.as_deref()) {
+        Ok(text) => out(text),
+        Err(err) => {
+            set_error(&err);
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// Renders a DIM 0.2 document (JSON text) to SVG through an external
+/// etassia executable — the ruby
+/// `Expressir::Interop::Expressg::Renderer#render` bridge. The engine is
+/// discovered through `EXPRESSIR_ETASSIA_BIN` (an executable, invoked as
+/// `etassia render FILE --output OUT`), then `etassia` on PATH; the
+/// ruby-tier in-process gem discovery does not apply. `options_json` may
+/// carry `env` (an object of environment lookups/overrides, the ruby
+/// `Renderer.new(env:)` hash). On failure returns NULL, sets
+/// `expr_last_error` to the message and
+/// `expr_expressg_render_error_kind` to the typed kind.
+#[no_mangle]
+pub extern "C" fn expr_expressg_render(
+    document_json: *const c_char,
+    options_json: *const c_char,
+) -> *mut c_char {
+    set_render_error_kind(None);
+    let Some(document_json) = input(document_json) else {
+        set_error("document_json is NULL");
+        set_render_error_kind(Some(
+            crate::interop::expressg::RenderErrorKind::InvalidDocument,
+        ));
+        return std::ptr::null_mut();
+    };
+    let options_json = input(options_json);
+    match crate::interop::expressg::render_svg(&document_json, options_json.as_deref()) {
+        Ok(svg) => {
+            set_render_error_kind(None);
+            out(svg)
+        }
+        Err(err) => {
+            set_error(&err.message);
+            set_render_error_kind(Some(err.kind));
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// The typed kind of the last `expr_expressg_render` failure on this
+/// thread: `"invalid_document"`, `"unavailable"`, `"unsupported"` or
+/// `"render"`, or `""` after a success or when the last render call did
+/// not fail.
+#[no_mangle]
+pub extern "C" fn expr_expressg_render_error_kind() -> *const c_char {
+    render_error_kind_ptr()
 }
 
 /// Renders the interface dependency GraphViz DOT text over a

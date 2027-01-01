@@ -282,7 +282,7 @@ fn add_diagram(
             unparsed.push(chomp(raw_line));
             diagnostics.push(diagnostic(
                 "malformed_svgmap_line",
-                format!("unparseable svgmap list line: {stripped}"),
+                format!("unparsable svgmap list line: {stripped}"),
                 schema_id,
                 &anchor,
                 json!({ "line": stripped }),

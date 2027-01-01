@@ -68,8 +68,10 @@ fn write_script(dir: &std::path::Path, name: &str, body: &str) -> String {
     path.to_string_lossy().into_owned()
 }
 
-fn env_options(env: &str) -> String {
-    format!(r#"{{"env": {env}}}"#)
+/// Builds the renderer options JSON with serde_json so platform paths
+/// (Windows backslashes) are escaped correctly on every host.
+fn env_options(env: serde_json::Value) -> String {
+    serde_json::json!({ "env": env }).to_string()
 }
 
 #[test]
@@ -111,9 +113,9 @@ fn invalid_documents_match_the_ruby_messages() {
     // Validation precedes engine discovery.
     let error = render_svg(
         "{}",
-        Some(&env_options(
-            r#"{"EXPRESSIR_ETASSIA_BIN": "/nonexistent/etassia"}"#,
-        )),
+        Some(&env_options(serde_json::json!({
+            "EXPRESSIR_ETASSIA_BIN": "/nonexistent/etassia"
+        }))),
     )
     .unwrap_err();
     assert_eq!(error.kind, RenderErrorKind::InvalidDocument);
@@ -124,9 +126,9 @@ fn invalid_documents_match_the_ruby_messages() {
 fn missing_and_unavailable_engines_are_typed() {
     let error = render_svg(
         &document(),
-        Some(&env_options(
-            r#"{"EXPRESSIR_ETASSIA_BIN": "/nonexistent/etassia"}"#,
-        )),
+        Some(&env_options(serde_json::json!({
+            "EXPRESSIR_ETASSIA_BIN": "/nonexistent/etassia"
+        }))),
     )
     .unwrap_err();
     assert_eq!(error.kind, RenderErrorKind::Unavailable);
@@ -139,7 +141,7 @@ fn missing_and_unavailable_engines_are_typed() {
     let path = cleanup.0.to_string_lossy().into_owned();
     let error = render_svg(
         &document(),
-        Some(&env_options(&format!(r#"{{"PATH": "{path}"}}"#))),
+        Some(&env_options(serde_json::json!({"PATH": path}))),
     )
     .unwrap_err();
     assert_eq!(error.kind, RenderErrorKind::Unavailable);
@@ -150,6 +152,34 @@ fn missing_and_unavailable_engines_are_typed() {
     );
     assert!(
         error.message.contains("EXPRESSIR_ETASSIA_BIN"),
+        "{}",
+        error.message
+    );
+
+    // Windows-style paths carry backslashes: the options JSON must encode
+    // them so the lookup reaches the engine instead of failing to parse.
+    let error = render_svg(
+        &document(),
+        Some(&env_options(serde_json::json!({
+            "EXPRESSIR_ETASSIA_BIN": r"C:\nonexistent\etassia.exe"
+        }))),
+    )
+    .unwrap_err();
+    assert_eq!(error.kind, RenderErrorKind::Unavailable);
+    assert_eq!(
+        error.message,
+        r"etassia executable not found at C:\nonexistent\etassia.exe (EXPRESSIR_ETASSIA_BIN)"
+    );
+    let error = render_svg(
+        &document(),
+        Some(&env_options(serde_json::json!({
+            "PATH": r"C:\nonexistent\etassia-bin"
+        }))),
+    )
+    .unwrap_err();
+    assert_eq!(error.kind, RenderErrorKind::Unavailable);
+    assert!(
+        error.message.starts_with("etassia is not available: "),
         "{}",
         error.message
     );
@@ -185,9 +215,9 @@ fn failing_engines_classify_as_render_errors() {
     }
     let error = render_svg(
         &document(),
-        Some(&env_options(
-            r#"{"EXPRESSIR_ETASSIA_BIN": "/usr/bin/false"}"#,
-        )),
+        Some(&env_options(serde_json::json!({
+            "EXPRESSIR_ETASSIA_BIN": "/usr/bin/false"
+        }))),
     )
     .unwrap_err();
     assert_eq!(error.kind, RenderErrorKind::Render);
@@ -202,10 +232,9 @@ fn failing_engines_classify_as_render_errors() {
     let script = write_script(&dir, "etassia", "echo boom >&2\nexit 2");
     let error = render_svg(
         &document(),
-        Some(&env_options(&format!(
-            r#"{{"EXPRESSIR_ETASSIA_BIN": "{}"}}"#,
-            script.replace('\\', "\\\\")
-        ))),
+        Some(&env_options(
+            serde_json::json!({"EXPRESSIR_ETASSIA_BIN": script}),
+        )),
     )
     .unwrap_err();
     assert_eq!(error.kind, RenderErrorKind::Render);
@@ -224,10 +253,9 @@ fn engines_predating_dim_02_classify_as_unsupported() {
     );
     let error = render_svg(
         &document(),
-        Some(&env_options(&format!(
-            r#"{{"EXPRESSIR_ETASSIA_BIN": "{}"}}"#,
-            script.replace('\\', "\\\\")
-        ))),
+        Some(&env_options(
+            serde_json::json!({"EXPRESSIR_ETASSIA_BIN": script}),
+        )),
     )
     .unwrap_err();
     assert_eq!(error.kind, RenderErrorKind::Unsupported);
@@ -247,10 +275,9 @@ fn engines_predating_dim_02_classify_as_unsupported() {
     let script = write_script(&dir, "variant", "echo 'unknown variant 0.2' >&2\nexit 1");
     let error = render_svg(
         &document(),
-        Some(&env_options(&format!(
-            r#"{{"EXPRESSIR_ETASSIA_BIN": "{}"}}"#,
-            script.replace('\\', "\\\\")
-        ))),
+        Some(&env_options(
+            serde_json::json!({"EXPRESSIR_ETASSIA_BIN": script}),
+        )),
     )
     .unwrap_err();
     assert_eq!(error.kind, RenderErrorKind::Unsupported);
@@ -265,10 +292,9 @@ fn engines_predating_dim_02_classify_as_unsupported() {
     let script = write_script(&dir, "other", "echo 'unknown field `bogus`' >&2\nexit 1");
     let error = render_svg(
         &document(),
-        Some(&env_options(&format!(
-            r#"{{"EXPRESSIR_ETASSIA_BIN": "{}"}}"#,
-            script.replace('\\', "\\\\")
-        ))),
+        Some(&env_options(
+            serde_json::json!({"EXPRESSIR_ETASSIA_BIN": script}),
+        )),
     )
     .unwrap_err();
     assert_eq!(error.kind, RenderErrorKind::Render);
@@ -285,10 +311,7 @@ fn a_working_engine_renders_svg_through_both_discovery_paths() {
         "printf '%s' '<svg xmlns=\"http://www.w3.org/2000/svg\">Demo diagram</svg>' > \"$4\"",
     );
 
-    let explicit = env_options(&format!(
-        r#"{{"EXPRESSIR_ETASSIA_BIN": "{}"}}"#,
-        script.replace('\\', "\\\\")
-    ));
+    let explicit = env_options(serde_json::json!({"EXPRESSIR_ETASSIA_BIN": script}));
     let svg = render_svg(&document(), Some(&explicit)).expect("render");
     assert!(svg.starts_with("<svg"), "{svg}");
     assert!(svg.contains("Demo diagram"), "{svg}");
@@ -302,7 +325,7 @@ fn a_working_engine_renders_svg_through_both_discovery_paths() {
     );
     let svg_path = render_svg(
         &document(),
-        Some(&env_options(&format!(r#"{{"PATH": "{path}"}}"#))),
+        Some(&env_options(serde_json::json!({"PATH": path}))),
     )
     .expect("render via PATH");
     assert_eq!(svg_path, svg);
@@ -318,10 +341,10 @@ fn a_working_engine_renders_svg_through_both_discovery_paths() {
     );
     let svg_priority = render_svg(
         &document(),
-        Some(&env_options(&format!(
-            r#"{{"PATH": "{path}", "EXPRESSIR_ETASSIA_BIN": "{}"}}"#,
-            script.replace('\\', "\\\\")
-        ))),
+        Some(&env_options(serde_json::json!({
+            "PATH": path,
+            "EXPRESSIR_ETASSIA_BIN": script
+        }))),
     )
     .expect("explicit executable wins");
     assert_eq!(svg_priority, svg);
@@ -339,10 +362,10 @@ fn renderer_environment_overrides_are_passed_to_the_engine() {
     );
     let svg = render_svg(
         &document(),
-        Some(&env_options(&format!(
-            r#"{{"EXPRESSIR_ETASSIA_BIN": "{}", "EXPRESSIR_TEST_VAR": "hello"}}"#,
-            script.replace('\\', "\\\\")
-        ))),
+        Some(&env_options(serde_json::json!({
+            "EXPRESSIR_ETASSIA_BIN": script,
+            "EXPRESSIR_TEST_VAR": "hello"
+        }))),
     )
     .expect("render with env");
     assert_eq!(svg, "<svg>hello</svg>");
@@ -356,10 +379,9 @@ fn engine_output_is_sanity_checked() {
     let missing = write_script(&dir, "no-output", "exit 0");
     let error = render_svg(
         &document(),
-        Some(&env_options(&format!(
-            r#"{{"EXPRESSIR_ETASSIA_BIN": "{}"}}"#,
-            missing.replace('\\', "\\\\")
-        ))),
+        Some(&env_options(
+            serde_json::json!({"EXPRESSIR_ETASSIA_BIN": missing}),
+        )),
     )
     .unwrap_err();
     assert_eq!(error.kind, RenderErrorKind::Render);
@@ -368,10 +390,9 @@ fn engine_output_is_sanity_checked() {
     let not_svg = write_script(&dir, "not-svg", "printf 'not svg' > \"$4\"");
     let error = render_svg(
         &document(),
-        Some(&env_options(&format!(
-            r#"{{"EXPRESSIR_ETASSIA_BIN": "{}"}}"#,
-            not_svg.replace('\\', "\\\\")
-        ))),
+        Some(&env_options(
+            serde_json::json!({"EXPRESSIR_ETASSIA_BIN": not_svg}),
+        )),
     )
     .unwrap_err();
     assert_eq!(error.kind, RenderErrorKind::Render);
@@ -380,10 +401,9 @@ fn engine_output_is_sanity_checked() {
     let empty = write_script(&dir, "empty", ": > \"$4\"");
     let error = render_svg(
         &document(),
-        Some(&env_options(&format!(
-            r#"{{"EXPRESSIR_ETASSIA_BIN": "{}"}}"#,
-            empty.replace('\\', "\\\\")
-        ))),
+        Some(&env_options(
+            serde_json::json!({"EXPRESSIR_ETASSIA_BIN": empty}),
+        )),
     )
     .unwrap_err();
     assert_eq!(error.kind, RenderErrorKind::Render);

@@ -4,9 +4,15 @@
 
 use regex::Regex;
 
+// Normalize CRLF so the checks hold on Windows checkouts too.
+fn normalized(text: String) -> String {
+    text.replace("\r\n", "\n")
+}
+
 fn repo_file(relative: &str) -> String {
-    std::fs::read_to_string(format!("{}/{relative}", env!("CARGO_MANIFEST_DIR")))
-        .unwrap_or_else(|e| panic!("{relative} is readable: {e}"))
+    let text = std::fs::read_to_string(format!("{}/{relative}", env!("CARGO_MANIFEST_DIR")))
+        .unwrap_or_else(|e| panic!("{relative} is readable: {e}"));
+    normalized(text)
 }
 
 #[test]
@@ -84,7 +90,9 @@ fn distribution_scripts_and_docs_are_present() {
         "scripts/update_homebrew_formula.sh",
     ] {
         let path = root.join(relative);
-        let contents = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{relative}: {e}"));
+        let contents = normalized(
+            std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{relative}: {e}")),
+        );
         assert!(contents.starts_with("#!/usr/bin/env bash\n"));
         assert!(contents.contains("set -euo pipefail"));
         #[cfg(unix)]

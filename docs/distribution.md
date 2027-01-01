@@ -129,6 +129,8 @@ expressir owl <input>              the OWL 2 Turtle rendering
 expressir json-schema <input>      the JSON Schema 2020-12 document
 expressir shacl <input> [format]   the SHACL 1.0 shapes graph (turtle/jsonld/context)
 expressir jsonld <input>           the JSON-LD @context document
+expressir expressg <input> [scope] [schema]  the EXPRESS-G DIM 0.2 document(s) (scope: entity|schema|pages)
+expressir expressg-render <dim>    render a DIM 0.2 JSON document to SVG via etassia
 expressir version                  the engine version
 expressir help                     the usage text
 ```
@@ -313,6 +315,101 @@ interface resolution) plus option and error coverage without Ruby;
 `RUST_MIN_STACK=67108864 EXPRESSIR_DIR=<expressir checkout> cargo test
 --test interop_parity` replays the Ruby lane over every `.exp` fixture
 in the expressir corpus.
+
+## EXPRESS-G DIM 0.2 and the etassia renderer
+
+The EXPRESS-G (ISO 10303-11:2004 Annex D) emitters (expressir#1092,
+porting the Ruby `Expressir::Interop::Expressg`) are implemented in the
+Rust core (`src/interop/expressg/`) with byte-for-byte parity against
+the Ruby emitter over the Annex J, j-example, `set_theory_schema` and
+construct-rich fixtures, and exposed on every tier:
+
+| Tier | Surface |
+| --- | --- |
+| Rust core | `interop::expressg::entity_json(wire_json, schema, options)`, `schema_json(wire_json, schema, options)`, `pages_json(wire_json, schema, options)`, `render_svg(document_json, options)` (native), `dim::errors(&document)` |
+| C ABI | `expr_expressg_entity(wire_json, schema, options_json)`, `expr_expressg_schema(wire_json, schema, options_json)`, `expr_expressg_pages(wire_json, schema, options_json)`, `expr_expressg_render(document_json, options_json)`, `expr_expressg_render_error_kind()` |
+| PyO3 | `expressg_entity(wire_json, schema=None, options=None)`, `expressg_schema(...)`, `expressg_pages(...)`, `expressg_render(document_json, options=None)`, `expressg_render_error_kind()` |
+| wasm | `expressg_entity(wire_json, schema, options_json)`, `expressg_schema(...)`, `expressg_pages(...)` — DIM documents only (no process execution) |
+| CLI | `expressir expressg <input> [scope] [schema]`, `expressir expressg-render <dim.json>` |
+
+Documents and options:
+
+- `entity_json` emits the entity-level DIM 0.2 document of one schema
+  (`Expressir::Interop::Expressg.entity_json`). `schema_json` emits the
+  schema-level diagram over the CLI entry set
+  (`schema_level_entries`): the selected schema (`schema` non-empty) or
+  every schema of the wire (`schema` empty), followed by the
+  `USE`/`REFERENCE` interface targets that are not loaded in the wire.
+  `pages_json` emits the page documents array (`Pages#export_json`).
+- The wire input may be a full ExpFile wire (`{"schemas": [...]}`,
+  where sibling schemas resolve `USE`/`REFERENCE FROM` interfaces and
+  `schema` selects the schema) or a single schema node (the Python/TS
+  `parse_schema(...)["schemas"][0]` form, with no repository scope —
+  matching the Ruby lone-`Schema.from_hash` hydration). Explicit page
+  plans read the schema's `__expressg` `remark_items`, so the wire must
+  carry attached remarks (the parse → `attach_remarks` pipeline, as in
+  the Ruby `Parser.from_file`).
+- Options JSON (object or null; omitted/null fields use the Ruby
+  defaults): entity `title`/`description` (string, `false` to omit the
+  field, null for the default); schema `title`/`description`/`graph_id`
+  (string or null; `title`/`description` also accept `false`); pages
+  `max_nodes` (default 20, clamped to at least 1), `include_schema_level`
+  (default false) and `plan` (`"auto"`, `"remarks"`, or null for the
+  Ruby default: the `__expressg` remarks when the schema has them, else
+  automatic pagination by connected components and the size budget).
+- Page plans, diagnostics, the `RemarkPlan` writer and the `Survey`
+  directory scan are Ruby/CLI/MCP orchestration over these documents;
+  the existing Ruby `export-expressg` / `export-expressg-svg` CLI and
+  MCP surfaces are unchanged.
+
+Renderer bridge (`render_svg` / `expr_expressg_render` /
+`expressg_render`) and etassia discovery:
+
+- The document is validated first with the Ruby renderer's
+  `InvalidDocumentError` semantics: malformed JSON, a non-object
+  document, or any `dim` other than `"0.2"` is rejected before engine
+  discovery.
+- The core bridge is language-neutral: it discovers an external etassia
+  executable from `EXPRESSIR_ETASSIA_BIN` (step 1 of the Ruby
+  `Renderer`), then `etassia` on `PATH` (step 5), invokes
+  `etassia render FILE --output OUT` in a private temporary directory,
+  and checks the produced SVG (non-empty, starts with `<`).
+- The Ruby renderer's in-process gem steps (`etassia` / `etassia-native`
+  loaded in-process, the `EXPRESSIR_ETASSIA_LIB` checkout path, and the
+  child Ruby bridge) are Ruby-tier only; they cannot apply to the
+  native C/Python/wasm core. Install an etassia executable (or set
+  `EXPRESSIR_ETASSIA_BIN`) for SVG rendering from any tier; the DIM
+  documents themselves need no engine.
+- Typed errors match the Ruby classes: `invalid_document` (document
+  validation), `unavailable` (no engine, or `EXPRESSIR_ETASSIA_BIN`
+  is not an executable), `unsupported` (the engine predates DIM 0.2:
+  an `unknown field` naming a DIM 0.2 field, or a message matching the
+  Ruby unsupported patterns), and `render` (non-zero exit, no SVG
+  written, or invalid SVG output). On the C ABI a failure returns NULL
+  with `expr_last_error` holding the message and
+  `expr_expressg_render_error_kind` returning the kind (`""` after a
+  success); the Python surface maps the kind to the typed exception
+  hierarchy; the wasm surface exposes DIM emission only.
+- `options_json` may carry `env` (an object of string/null environment
+  overrides, the Ruby `Renderer.new(env:)` hash): when present, engine
+  lookups read only that map (except `PATH`, which falls back to the
+  process environment when absent), and its entries are passed to the
+  child process.
+- The wasm surface has no process execution: it exposes `expressg_entity`,
+  `expressg_schema` and `expressg_pages` only, and the core
+  `render_svg` reports `unavailable` when compiled for wasm32.
+
+Verification: `cargo test --test interop_expressg` checks the committed
+Ruby-generated goldens (Annex J `annex_j1`-`annex_j4`, `j_example1`
+entity/schema, `j_example2` schema, `set_theory_schema` entity and page
+plan, the construct-rich inline schemas, unloaded interface targets,
+lone-schema-node documents, title/description/graph_id options and the
+`Dim.errors` messages) without Ruby; `cargo test --test
+expressg_renderer` covers the renderer validation, discovery and typed
+errors (with a fake etassia executable on unix); `RUST_MIN_STACK=67108864
+EXPRESSIR_DIR=<expressir checkout> cargo test --test interop_parity`
+replays entity, schema and page documents against the Ruby lane over
+every `.exp` fixture in the corpus.
 
 ## Docker
 
@@ -532,6 +629,8 @@ after the distribution steps evolve.
 cargo test --test c_abi_header      # header drift gate (no cbindgen needed)
 cargo test --test c_express_abi     # C ABI behavior smoke test
 cargo test --test interop_shacl     # SHACL/JSON-LD Ruby-golden parity (no Ruby needed)
+cargo test --test interop_expressg  # EXPRESS-G DIM 0.2 Ruby-golden parity (no Ruby needed)
+cargo test --test expressg_renderer # EXPRESS-G renderer bridge typed errors
 cargo test --test cli_binary        # CLI subcommands through the binary
 cargo clippy --all-targets
 cargo fmt --all --check

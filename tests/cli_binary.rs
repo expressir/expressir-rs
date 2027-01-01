@@ -130,3 +130,56 @@ fn cli_stdin_and_errors() {
     let (_, err, ok) = run(&["format"]);
     assert!(!ok && err.contains("missing input"));
 }
+
+fn expressg_fixture(name: &str) -> String {
+    format!(
+        "{}/tests/fixtures/expressg/{name}",
+        env!("CARGO_MANIFEST_DIR")
+    )
+}
+
+fn expressg_golden(name: &str) -> String {
+    std::fs::read_to_string(expressg_fixture(name))
+        .unwrap_or_else(|err| panic!("read {name}: {err}"))
+        .replace("\r\n", "\n")
+}
+
+#[test]
+fn cli_expressg_exports() {
+    let path = expressg_fixture("annex_j1.exp");
+    let (out, _, ok) = run(&["expressg", &path]);
+    assert!(ok, "expressg entity runs");
+    assert_eq!(out, expressg_golden("annex_j1.entity.json"));
+
+    let (out, _, ok) = run(&["expressg", &path, "pages"]);
+    assert!(ok, "expressg pages runs");
+    assert_eq!(out, expressg_golden("annex_j1.pages_default.json"));
+
+    let example = expressg_fixture("j_example1.exp");
+    let (out, _, ok) = run(&["expressg", &example, "schema"]);
+    assert!(ok, "expressg schema runs");
+    assert_eq!(out, expressg_golden("j_example1.schema.json"));
+    let (out, _, ok) = run(&["expressg", &example, "schema", "geom"]);
+    assert!(ok, "expressg selected schema runs");
+    assert_eq!(
+        out.trim_end(),
+        expressg_golden("j_example1.schema_geom.json").trim_end()
+    );
+
+    let (_, err, ok) = run(&["expressg", &path, "diagram"]);
+    assert!(
+        !ok && err.contains("unknown expressg scope 'diagram'"),
+        "{err}"
+    );
+
+    // Renderer typed error through the CLI (invalid document).
+    let (_, err, ok) = run(&[
+        "expressg-render",
+        &expressg_fixture("dim_broken_document.json"),
+    ]);
+    assert!(
+        !ok && err.contains("expressg render [invalid_document]"),
+        "{err}"
+    );
+    assert!(err.contains("renders DIM 0.2 documents only"), "{err}");
+}

@@ -349,6 +349,52 @@ pub fn jsonld_json(
     crate::interop::jsonld_context_json(&schema_json, base_iri.as_deref().unwrap_or(""), pretty)
 }
 
+/// Renders a schema wire as an EXPRESS-G Annex D entity-level DIM 0.2
+/// document; `schema` None or empty selects the first schema of an
+/// ExpFile wire (or the lone schema node); `options_json` may carry
+/// `title` / `description` (string, false to omit, null for default).
+pub fn expressg_entity_json(
+    wire_json: String,
+    schema: Option<String>,
+    options_json: Option<String>,
+) -> Result<String, String> {
+    crate::interop::expressg::entity_json(
+        &wire_json,
+        schema.as_deref().unwrap_or(""),
+        options_json.as_deref(),
+    )
+}
+
+/// Renders a schema wire as an EXPRESS-G Annex D schema-level DIM 0.2
+/// document over the CLI entry set; `options_json` may carry `title`,
+/// `description` and `graph_id`.
+pub fn expressg_schema_json(
+    wire_json: String,
+    schema: Option<String>,
+    options_json: Option<String>,
+) -> Result<String, String> {
+    crate::interop::expressg::schema_json(
+        &wire_json,
+        schema.as_deref().unwrap_or(""),
+        options_json.as_deref(),
+    )
+}
+
+/// Renders a schema wire as the EXPRESS-G page DIM 0.2 documents (a
+/// JSON array); `options_json` may carry `max_nodes`,
+/// `include_schema_level` and `plan` (`"auto"` / `"remarks"`).
+pub fn expressg_pages_json(
+    wire_json: String,
+    schema: Option<String>,
+    options_json: Option<String>,
+) -> Result<String, String> {
+    crate::interop::expressg::pages_json(
+        &wire_json,
+        schema.as_deref().unwrap_or(""),
+        options_json.as_deref(),
+    )
+}
+
 /// Renders the interface dependency GraphViz DOT text over a
 /// repository wire; `options_json` None or empty selects the ruby
 /// defaults (expressir-rs#294).
@@ -675,6 +721,33 @@ mod bindings {
         pretty: bool,
     ) -> Result<String, String> {
         super::jsonld_json(schema_json, base_iri, pretty)
+    }
+
+    #[wasm_bindgen]
+    pub fn expressg_entity(
+        wire_json: String,
+        schema: Option<String>,
+        options_json: Option<String>,
+    ) -> Result<String, String> {
+        super::expressg_entity_json(wire_json, schema, options_json)
+    }
+
+    #[wasm_bindgen]
+    pub fn expressg_schema(
+        wire_json: String,
+        schema: Option<String>,
+        options_json: Option<String>,
+    ) -> Result<String, String> {
+        super::expressg_schema_json(wire_json, schema, options_json)
+    }
+
+    #[wasm_bindgen]
+    pub fn expressg_pages(
+        wire_json: String,
+        schema: Option<String>,
+        options_json: Option<String>,
+    ) -> Result<String, String> {
+        super::expressg_pages_json(wire_json, schema, options_json)
     }
 
     #[wasm_bindgen]

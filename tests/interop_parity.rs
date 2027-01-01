@@ -1,13 +1,17 @@
-//! Rust-vs-Ruby interop parity (expressir#641, expressir#1093): OWL 2
-//! Turtle, JSON Schema 2020-12, the SHACL 1.0 shapes graph (Turtle and
-//! JSON-LD), the JSON-LD `@context`, and the interface GraphViz
-//! emitter. The Ruby lane runs `Interop::Owl.export` /
-//! `Interop::JsonSchema.export` / `Interop::Shacl` / `Interop::JsonLd` /
-//! `Express::InterfaceDot#write` over hydrated wires; the rs lane
-//! replays `interop::{owl_json, json_schema_json, shacl_export_json,
-//! interface_dot}` over the same wire (OWL, SHACL and JSON-LD render the
-//! wire's first schema with its siblings as the interface scope).
-//! Skipped without EXPRESSIR_DIR.
+//! Rust-vs-Ruby interop parity (expressir#641, expressir#1093,
+//! expressir#1092): OWL 2 Turtle, JSON Schema 2020-12, the SHACL 1.0
+//! shapes graph (Turtle and JSON-LD), the JSON-LD `@context`, the
+//! EXPRESS-G DIM 0.2 documents (entity level, schema level, page
+//! documents), and the interface GraphViz emitter. The Ruby lane runs
+//! `Interop::Owl.export` / `Interop::JsonSchema.export` /
+//! `Interop::Shacl` / `Interop::JsonLd` /
+//! `Interop::Expressg` (EntityLevel, SchemaLevel over the CLI entry
+//! set, Pages) / `Express::InterfaceDot#write` over hydrated wires; the
+//! rs lane replays `interop::{owl_json, json_schema_json,
+//! shacl_export_json, interface_dot}` and `interop::expressg::{entity_json,
+//! schema_json, pages_json}` over the same wire (OWL, SHACL and JSON-LD
+//! render the wire's first schema with its siblings as the interface
+//! scope). Skipped without EXPRESSIR_DIR.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -40,6 +44,21 @@ request["files"].each do |path, wire|
       row["jsonld_context"] = Expressir::Interop::JsonLd.export(schema, base_iri: "https://gate.example/x#")
       row["jsonld_context_default"] = Expressir::Interop::JsonLd.export(schema)
       row["jsonld_context_compact"] = Expressir::Interop::JsonLd.export(schema, base_iri: "https://gate.example/x#", pretty: false)
+      row["expressg_entity"] = Expressir::Interop::Expressg::EntityLevel.new(schema).export_json
+      entries = model.schemas.dup
+      ids = model.schemas.map { |entry| entry.id.to_s }
+      model.schemas.each do |entry|
+        Array(entry.interfaces).each do |iface|
+          ref = iface.schema
+          name = ref.is_a?(String) ? ref : (ref.respond_to?(:id) ? ref.id : nil)
+          next if name.nil?
+          next if ids.any? { |id| id.casecmp?(name.to_s) }
+          entries << name.to_s
+          ids << name.to_s
+        end
+      end
+      row["expressg_schema"] = Expressir::Interop::Expressg::SchemaLevel.new(entries, repository: model).export_json
+      row["expressg_pages"] = Expressir::Interop::Expressg::Pages.new(schema, base_dir: nil).export_json
     end
     if model.schemas.length > 1
       repository = Expressir::Model::Repository.new(schemas: model.schemas)
@@ -238,6 +257,44 @@ fn run_parity() {
                 format,
                 pretty,
             ) {
+                Ok(text) => text,
+                Err(message) => format!("ERROR {message}"),
+            };
+            compared += 1;
+            if actual != expected {
+                mismatches.push(format!(
+                    "{key}/{key_name}: rust {} bytes / ruby {} bytes — first diff at {}",
+                    actual.len(),
+                    expected.len(),
+                    actual
+                        .as_bytes()
+                        .iter()
+                        .zip(expected.as_bytes().iter())
+                        .position(|(a, b)| a != b)
+                        .unwrap_or(actual.len().min(expected.len()))
+                ));
+            }
+        }
+
+        let wire_text = wire.to_string();
+        for (key_name, actual) in [
+            (
+                "expressg_entity",
+                expressir::interop::expressg::entity_json(&wire_text, "", None),
+            ),
+            (
+                "expressg_schema",
+                expressir::interop::expressg::schema_json(&wire_text, "", None),
+            ),
+            (
+                "expressg_pages",
+                expressir::interop::expressg::pages_json(&wire_text, "", None),
+            ),
+        ] {
+            let Some(expected) = row[key_name].as_str() else {
+                continue;
+            };
+            let actual = match actual {
                 Ok(text) => text,
                 Err(message) => format!("ERROR {message}"),
             };

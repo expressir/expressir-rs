@@ -5,10 +5,14 @@
 # rust:1-bookworm, then ships them on debian:bookworm-slim with the C
 # header, running as the non-root `expressir` user (uid 10001).
 #
-#   docker build -t expressir .
-#   docker run --rm expressir version
-#   docker run --rm -v "$PWD:/work" expressir parse /work/schema.exp
-#   cat schema.exp | docker run --rm -i expressir format -
+# Published images (ghcr.io/expressir/expressir-rs:<version>, <major>.<minor>,
+# latest) are built and smoke tested by .github/workflows/distribution.yml.
+#
+#   docker build --build-arg EXPRESSIR_VERSION=2.5.37 -t expressir:2.5.37 .
+#   scripts/container_smoke_test.sh expressir:2.5.37 2.5.37
+#   docker run --rm expressir:2.5.37 version
+#   docker run --rm -v "$PWD:/work" expressir:2.5.37 parse /work/schema.exp
+#   cat schema.exp | docker run --rm -i expressir:2.5.37 format -
 #
 # The C ABI consumers inside the image find the header at
 # /usr/local/include/expressir.h and the cdylib at
@@ -30,6 +34,17 @@ COPY src ./src
 RUN cargo build --release --locked --bin expressir --lib
 
 FROM debian:bookworm-slim AS runtime
+
+# OCI metadata: the source label links the GHCR package to this repository
+# and makes it inherit the repository's access; the release workflow passes
+# the release version through EXPRESSIR_VERSION.
+ARG EXPRESSIR_VERSION=dev
+LABEL org.opencontainers.image.title="expressir" \
+      org.opencontainers.image.description="Rust engine for EXPRESS (ISO 10303-11) schemas and Part 21 populations" \
+      org.opencontainers.image.source="https://github.com/expressir/expressir-rs" \
+      org.opencontainers.image.url="https://github.com/expressir/expressir-rs" \
+      org.opencontainers.image.licenses="MIT" \
+      org.opencontainers.image.version="${EXPRESSIR_VERSION}"
 
 # ca-certificates keeps TLS tooling usable inside the image; the
 # expressir group/user give the CLI a fixed non-root identity.

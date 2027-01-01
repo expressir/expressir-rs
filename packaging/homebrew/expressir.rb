@@ -4,20 +4,36 @@
 # Homebrew formula template for the expressir CLI (expressir-rs#314).
 #
 # The formula builds the `expressir` binary from the released crates.io
-# tarball with `cargo install`. It lives in-tree as a template: bump
-# `url` and `sha256` with each release (the crates.io tarball is
-# immutable per version), then install it directly or copy it into a
-# tap:
+# tarball with `cargo install`; `url` and `sha256` pin the immutable
+# crates.io tarball of one version. Release automation
+# (.github/workflows/distribution.yml) regenerates this formula for every
+# release tag with scripts/update_homebrew_formula.sh and publishes it as
+# Formula/expressir.rb in the expressir/homebrew-tap tap and as the
+# `expressir.rb` asset of the GitHub release.
 #
-#   brew install --formula ./packaging/homebrew/expressir.rb
-#   brew test expressir
+# This in-tree file is the template the release workflow starts from.
+# Refresh its pin with the same script (crates.io tarballs are immutable,
+# so the checksum is stable for a version):
+#
+#   scripts/update_homebrew_formula.sh <version>
+#
+# Homebrew 7 refuses path formulae (brew install --formula ./expressir.rb),
+# so install through the published tap or a throwaway local tap:
+#
+#   brew tap expressir/tap && brew trust expressir/tap
+#   brew install expressir/tap/expressir
+#   brew test expressir/tap/expressir
+#
+#   brew tap-new local/expressir --no-git
+#   cp packaging/homebrew/expressir.rb "$(brew --repo local/expressir)/Formula/expressir.rb"
+#   brew trust local/expressir && brew install local/expressir/expressir
 #
 # See docs/distribution.md for the full distribution guide.
 class Expressir < Formula
   desc "Rust engine for EXPRESS (ISO 10303-11) schemas and Part 21 populations"
   homepage "https://github.com/expressir/expressir-rs"
-  url "https://static.crates.io/crates/expressir/expressir-2.5.35.crate"
-  sha256 "8c275028045275d99893658e1cf8221a64f1aeeac46d22dc1a6244752ab79f9d"
+  url "https://static.crates.io/crates/expressir/expressir-2.5.37.crate"
+  sha256 "541e1164b85f5ca66a4cea40fc8a59795056cfb5d25472c4fd2447a0161e4655"
   license "MIT"
 
   head "https://github.com/expressir/expressir-rs.git", branch: "main"

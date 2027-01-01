@@ -13,7 +13,7 @@
 //! cross-schema `USE`/`REFERENCE FROM` pair (interface resolution).
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
 
@@ -23,15 +23,24 @@ fn fixture_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/shacl")
 }
 
+/// Reads a fixture with LF line endings. The golden outputs are
+/// Ruby-generated strings (LF), so a CRLF checkout (the Windows
+/// runners check text files out with CRLF endings) must not make
+/// the byte comparisons fail; `.gitattributes` also marks the fixture
+/// tree `-text` so the checkout stays LF.
+fn read_lf(path: &Path) -> String {
+    fs::read_to_string(path)
+        .unwrap_or_else(|err| panic!("read {}: {err}", path.display()))
+        .replace("\r\n", "\n")
+}
+
 fn fixture(name: &str) -> String {
-    let path = fixture_dir().join(name);
-    fs::read_to_string(&path).unwrap_or_else(|err| panic!("read {}: {err}", path.display()))
+    read_lf(&fixture_dir().join(name))
 }
 
 fn wire_of(stem: &str) -> Value {
     let path = fixture_dir().join(format!("{stem}.exp"));
-    let source =
-        fs::read_to_string(&path).unwrap_or_else(|err| panic!("read {}: {err}", path.display()));
+    let source = read_lf(&path);
     let tree = expressir::ParsedTree::parse(&source).expect("fixture parses");
     tree.to_model_json(&path.to_string_lossy())
         .expect("fixture wire")

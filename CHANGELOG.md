@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- SARIF 2.1.0 and validation receipts in core, C ABI, PyO3, wasm and CLI ([#1102](https://github.com/expressir/expressir-rs/pull/1102)) ([#325](https://github.com/expressir/expressir-rs/pull/325)) by @[object]
+- EXPRESS-G DIM 0.2 emission and renderer bridge ([#1092](https://github.com/expressir/expressir-rs/pull/1092)) ([#324](https://github.com/expressir/expressir-rs/pull/324)) by @[object]
+- SHACL 1.0 and JSON-LD export in core, C ABI, PyO3 and wasm ([#1093](https://github.com/expressir/expressir-rs/pull/1093)) ([#321](https://github.com/expressir/expressir-rs/pull/321)) by @[object]
+- Publish container image and Homebrew formula ([#322](https://github.com/expressir/expressir-rs/pull/322)) by @[object]
+
+### Fixed
+
+- Port the OWL 2 export scope to the core ([#326](https://github.com/expressir/expressir-rs/pull/326)) by @[object]
+
 ### Other
 
 - Incremental wire splice across edits (rs#1212) ([#318](https://github.com/expressir/expressir-rs/pull/318)) by @[object]

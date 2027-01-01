@@ -265,15 +265,21 @@ require "expressir"
 
 request = JSON.parse($stdin.read)
 Dir.chdir(request["dir"])
-out = { "version" => Expressir::VERSION, "sarifs" => {} }
+core_available = Expressir::Express::Core.bind?(:check_model_hash)
+out = { "version" => Expressir::VERSION, "core_available" => core_available, "sarifs" => {} }
 request["fixtures"].each do |row|
   stem = row["stem"]
   dialect = row["dialect"]
   repo = Expressir::Express::Parser.from_file("#{stem}.exp")
-  core_notes = Expressir::Express::Checker.new(repo, dialect: dialect).check.notes
+  # Without a native extension the default checker falls back to the Ruby
+  # walk when this runs in CI; only compare the core lane when the core
+  # checker actually ran (the golden fixtures cover the core bytes there).
+  core_notes = if core_available
+                 Expressir::Express::Checker.new(repo, dialect: dialect).check.notes
+               end
   walk_notes = Expressir::Express::Checker.new(repo, dialect: dialect, use_core: false).check.notes
   out["sarifs"][stem] = {
-    "core" => Expressir::Express::CheckSarif.new(repo, core_notes, tool_version: Expressir::VERSION).to_json,
+    "core" => core_notes && Expressir::Express::CheckSarif.new(repo, core_notes, tool_version: Expressir::VERSION).to_json,
     "nodes" => Expressir::Express::CheckSarif.new(repo, walk_notes, tool_version: Expressir::VERSION).to_json
   }
 end
@@ -327,6 +333,7 @@ fn sarif_matches_ruby_over_fixtures() {
     }
     let parsed: Value = serde_json::from_slice(&output.stdout).expect("harness json");
     let version = parsed["version"].as_str().expect("version");
+    let core_available = parsed["core_available"].as_bool().unwrap_or(false);
     for row in [
         "clean_schema",
         "constructs",
@@ -338,8 +345,10 @@ fn sarif_matches_ruby_over_fixtures() {
         let mut wire = wire_of(row, &source);
         let core = expressir::sarif::check_sarif_for_wire_json(&mut wire, None, &opts, false)
             .expect("core sarif");
-        let expected_core = parsed["sarifs"][row]["core"].as_str().expect("core");
-        assert_eq!(core, expected_core, "{row}: core SARIF drifted from Ruby");
+        if core_available {
+            let expected_core = parsed["sarifs"][row]["core"].as_str().expect("core");
+            assert_eq!(core, expected_core, "{row}: core SARIF drifted from Ruby");
+        }
         let mut wire = wire_of(row, &source);
         let nodes = expressir::sarif::check_sarif_for_wire_json(&mut wire, None, &opts, true)
             .expect("nodes sarif");
@@ -351,12 +360,14 @@ fn sarif_matches_ruby_over_fixtures() {
     let mut wire = wire_of("dialect_1994", &source);
     let core = expressir::sarif::check_sarif_for_wire_json(&mut wire, Some("1994"), &opts, false)
         .expect("dialect core");
-    assert_eq!(
-        core,
-        parsed["sarifs"]["dialect_1994"]["core"]
-            .as_str()
-            .expect("dialect core")
-    );
+    if core_available {
+        assert_eq!(
+            core,
+            parsed["sarifs"]["dialect_1994"]["core"]
+                .as_str()
+                .expect("dialect core")
+        );
+    }
     let mut wire = wire_of("dialect_1994", &source);
     let nodes = expressir::sarif::check_sarif_for_wire_json(&mut wire, Some("1994"), &opts, true)
         .expect("dialect nodes");

@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Mirror EXPRESS-G DIM port sizing and layout spacing ([#329](https://github.com/expressir/expressir-rs/pull/329)) by @[object]
+
 ### Added
 
 - EXPRESS-G DIM 0.2 emission and renderer bridge ([#1092](https://github.com/expressir/expressir-rs/pull/1092)) ([#324](https://github.com/expressir/expressir-rs/pull/324))

@@ -85,11 +85,12 @@ impl<'a, 'g, 'p> EntityPageBuilder<'a, 'g, 'p> {
         self.collect_page_definitions();
         self.collect_connectors();
         let descriptors = self.build_edge_descriptors();
-        let children = self.build_children();
+        let mut children = self.build_children();
         let edges: Vec<Value> = descriptors
             .iter()
             .filter_map(|descriptor| self.dim_edge(descriptor))
             .collect();
+        dim::apply_port_heights(&mut children, &edges);
         let schema_id = model::id_text(self.schema).unwrap_or_default();
         let graph_id = format!("schema-{schema_id}-page-{}", self.spec.page_number);
         dim::document(

@@ -3,6 +3,7 @@
 //! (etassia/docs#26, etassia/etassia-rs#113, expressir#1055).
 
 use serde_json::{Map, Value};
+use std::collections::{BTreeMap, BTreeSet};
 
 pub(crate) const DIM_VERSION: &str = "0.2";
 pub(crate) const NOTATION: &str = "express-g";
@@ -82,6 +83,15 @@ const MIN_HEIGHT: usize = 40;
 const VERTICAL_PADDING: usize = 20;
 const LINE_HEIGHT: usize = 20;
 
+const PORT_ROW_HEIGHT: usize = 20;
+const PORT_VERTICAL_PADDING: usize = 16;
+const LABEL_CHARACTER_WIDTH: f64 = 7.2;
+const LABEL_PADDING: f64 = 8.0;
+const DEFAULT_LAYER_SPACING: f64 = 120.0;
+const ROUTE_TRACK_SPACING: f64 = 5.0;
+const ROUTE_LAYER_MARGIN: f64 = 24.0;
+const MAX_EDGE_SPACING: f64 = 200.0;
+
 /// One DIM label `{kind: "label", text, role}` in Ruby insertion order.
 pub(crate) fn label(text: &str, role: &str) -> Value {
     let mut map = Map::new();
@@ -91,13 +101,11 @@ pub(crate) fn label(text: &str, role: &str) -> Value {
     Value::Object(map)
 }
 
-/// A label's `placement`: one of the vocabulary strings or a 0..1
-/// fraction along the edge (the ruby `SchemaLevel` interpolates
-/// multiple interface labels).
+/// A label's `placement`: one of the vocabulary strings
+/// (`source`, `middle`, `target`).
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Placement {
     Text(String),
-    Fraction(f64),
 }
 
 /// One normalized edge label (the ruby `normalize_label` field order:
@@ -130,11 +138,6 @@ impl Label {
             match placement {
                 Placement::Text(text) => {
                     map.insert("placement".into(), Value::String(text.clone()));
-                }
-                Placement::Fraction(value) => {
-                    if let Some(number) = serde_json::Number::from_f64(*value) {
-                        map.insert("placement".into(), Value::Number(number));
-                    }
                 }
             }
         }
@@ -331,7 +334,7 @@ pub(crate) fn document(
     }
     let mut graph = Map::new();
     graph.insert("id".into(), Value::String(sanitize_id(graph_id)));
-    graph.insert("layoutOptions".into(), options_map(DEFAULT_LAYOUT_OPTIONS));
+    graph.insert("layoutOptions".into(), layout_options(&edges));
     graph.insert("children".into(), Value::Array(children));
     graph.insert("edges".into(), Value::Array(edges));
     map.insert("graph".into(), Value::Object(graph));
@@ -362,6 +365,128 @@ fn node_width(content: &[Value]) -> usize {
 fn node_height(content: &[Value]) -> usize {
     let lines = content.len().max(1);
     MIN_HEIGHT.max(VERTICAL_PADDING + LINE_HEIGHT * lines)
+}
+
+fn port_height(units: usize) -> usize {
+    if units < 2 {
+        return MIN_HEIGHT;
+    }
+    MIN_HEIGHT.max(PORT_VERTICAL_PADDING + PORT_ROW_HEIGHT * units)
+}
+
+fn edge_ids(edge: &Value, key: &str) -> Vec<String> {
+    edge.get(key)
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// `Dim.apply_port_heights!`: grow nodes so every relationship line on
+/// one side gets its own port row. Thick inheritance edges share one
+/// trunk anchor per node side.
+pub(crate) fn apply_port_heights(children: &mut [Value], edges: &[Value]) {
+    if children.is_empty() || edges.is_empty() {
+        return;
+    }
+    let mut source_units: BTreeMap<String, usize> = BTreeMap::new();
+    let mut target_units: BTreeMap<String, usize> = BTreeMap::new();
+    let mut thick_sources: BTreeSet<String> = BTreeSet::new();
+    let mut thick_targets: BTreeSet<String> = BTreeSet::new();
+    for edge in edges {
+        let sources = edge_ids(edge, "sources");
+        let targets = edge_ids(edge, "targets");
+        if sources.len() == 1 && sources == targets {
+            continue;
+        }
+        let thick = edge.get("line").and_then(Value::as_str) == Some("thick");
+        for id in sources {
+            if thick && !thick_sources.insert(id.clone()) {
+                continue;
+            }
+            *source_units.entry(id).or_insert(0) += 1;
+        }
+        for id in targets {
+            if thick && !thick_targets.insert(id.clone()) {
+                continue;
+            }
+            *target_units.entry(id).or_insert(0) += 1;
+        }
+    }
+    for child in children.iter_mut() {
+        let Some(id) = child.get("id").and_then(Value::as_str).map(str::to_string) else {
+            continue;
+        };
+        let units = source_units
+            .get(&id)
+            .copied()
+            .unwrap_or(0)
+            .max(target_units.get(&id).copied().unwrap_or(0));
+        if units < 2 {
+            continue;
+        }
+        let needed = port_height(units) as i64;
+        let current = child.get("height").and_then(Value::as_f64).unwrap_or(0.0);
+        if needed as f64 > current {
+            if let Some(object) = child.as_object_mut() {
+                object.insert("height".into(), Value::from(needed));
+            }
+        }
+    }
+}
+
+fn edge_label_width(text: &str) -> f64 {
+    text.chars().count() as f64 * LABEL_CHARACTER_WIDTH + LABEL_PADDING
+}
+
+/// `Dim.layout_options`: enough room for the widest relationship label
+/// and one orthogonal route track per edge.
+fn layout_options(edges: &[Value]) -> Value {
+    let mut spacing = DEFAULT_LAYER_SPACING;
+    let mut widest: Option<f64> = None;
+    for edge in edges {
+        let mut texts: Vec<&str> = Vec::new();
+        if let Some(labels) = edge.get("labels").and_then(Value::as_array) {
+            for label in labels {
+                if let Some(text) = label.get("text").and_then(Value::as_str) {
+                    texts.push(text);
+                }
+            }
+        }
+        if let Some(label) = edge.get("label") {
+            if let Some(text) = label.get("text").and_then(Value::as_str) {
+                texts.push(text);
+            }
+        }
+        for text in texts {
+            let width = edge_label_width(text);
+            widest = Some(widest.map_or(width, |current: f64| current.max(width)));
+        }
+    }
+    if let Some(width) = widest {
+        spacing = spacing.max((width + ROUTE_LAYER_MARGIN).ceil());
+    }
+    if !edges.is_empty() {
+        let edge_spacing =
+            (edges.len() as f64 * ROUTE_TRACK_SPACING + ROUTE_LAYER_MARGIN).min(MAX_EDGE_SPACING);
+        spacing = spacing.max(edge_spacing);
+    }
+    let spacing = spacing.ceil() as i64;
+    let mut options = Map::new();
+    for (key, value) in DEFAULT_LAYOUT_OPTIONS {
+        let value = if *key == "elk.layered.spacing.nodeNodeBetweenLayers" {
+            spacing.to_string()
+        } else {
+            (*value).to_string()
+        };
+        options.insert((*key).into(), Value::String(value));
+    }
+    Value::Object(options)
 }
 
 /// XML NCName-safe identifier: letters, digits, underscore, hyphen,

@@ -114,11 +114,6 @@ fn pick_instance(
     instance_id(entry, index)
 }
 
-/// Ruby `(x).round(3)` over a positive fraction.
-fn round3(value: f64) -> f64 {
-    (value * 1000.0).round() / 1000.0
-}
-
 fn interface_labels(interface: &Value) -> Vec<Label> {
     let items = model::interface_items(interface);
     if items.is_empty() {
@@ -140,18 +135,9 @@ fn interface_labels(interface: &Value) -> Vec<Label> {
     } else {
         "above"
     };
-    let total = texts.len();
     texts
         .into_iter()
-        .enumerate()
-        .map(|(index, text)| {
-            let placement = if total == 1 {
-                Placement::Text("middle".to_string())
-            } else {
-                Placement::Fraction(round3((index + 1) as f64 / (total + 1) as f64))
-            };
-            Label::at(text, placement, side)
-        })
+        .map(|text| Label::at(text, Placement::Text("source".to_string()), side))
         .collect()
 }
 
@@ -242,6 +228,7 @@ pub(crate) fn build(
         .map(str::to_string)
         .unwrap_or_else(|| format!("schemas-{}", ids.join("-")));
     let edges = build_edges(entries, instances);
+    dim::apply_port_heights(&mut children, &edges);
     dim::document(
         &graph_id,
         children,

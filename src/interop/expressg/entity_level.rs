@@ -42,7 +42,7 @@ pub(crate) fn build(
             }))
         })
         .collect();
-    let children: Vec<Value> = graph
+    let mut children: Vec<Value> = graph
         .nodes
         .iter()
         .map(|node| {
@@ -58,6 +58,7 @@ pub(crate) fn build(
             })
         })
         .collect();
+    dim::apply_port_heights(&mut children, &edges);
     let title =
         title.resolve(|| format!("Complete entity level diagram of {schema_id} (Page 1 of 1)"));
     let description =
